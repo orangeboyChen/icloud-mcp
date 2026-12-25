@@ -41,7 +41,7 @@ The Shortcut only transmits text and available metadata returned by Find Message
 
 The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the read client. The server does not log in to Apple or require a Mac after the Shortcut is signed.
 
-Build and sign the template on macOS, then transfer the signed file to the iPhone:
+Download the signed, credential-free [Messages Shortcut](shortcuts/Messages.shortcut) and open it on the iPhone. During import, replace the placeholder HTTPS origin and ingest key in the two questions. The file contains no account, URL or personal data. If the direct download is blocked by the current iOS policy, build and sign the same template on macOS:
 
 ```sh
 python3 shortcuts/build.py Messages.unsigned.shortcut
@@ -51,7 +51,7 @@ shortcuts sign --mode anyone --input Messages.unsigned.shortcut --output Message
 
 Open the installed Shortcut while the phone is unlocked. Set the HTTPS origin without a trailing slash and enter the ingest key without the `Bearer` prefix. Confirm that **Find Messages** uses the date window, has no result limit, and that **Repeat Each** receives the Messages output. Run it once with synthetic data before using personal messages. The full field, wire-format and device checklist is in the [Shortcut guide](shortcuts/README.md).
 
-To run every 30 minutes, create 48 daily **Time of Day** personal automations, one at each half-hour slot, and choose this Shortcut with **Run Immediately**. iOS does not provide a single native half-hour repeat trigger. Test two slots first and check the next window after a missed run.
+Personal automations are device-local and Apple does not export them with a Shortcut file. To run every 30 minutes, create 48 daily **Time of Day** automations, one at each half-hour slot, and choose this Shortcut with **Run Immediately**. iOS does not provide a single native half-hour repeat trigger. Test two slots first and check the next window after a missed run.
 
 ## Messages API
 
