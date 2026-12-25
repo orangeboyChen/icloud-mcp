@@ -37,6 +37,22 @@ Follow the [Shortcut guide](shortcuts/README.md) to build or import the placehol
 
 The Shortcut only transmits text and available metadata returned by Find Messages. SMS, iMessage and other conversations in the selected range may be included. There is no Apple login, registration, push connection or direct iCloud database access on the server. Imported rows form an append-only archive. Edits, deletions, read flags and attachments on the phone are outside this protocol.
 
+## Shortcut setup
+
+The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the read client. The server does not log in to Apple or require a Mac after the Shortcut is signed.
+
+Build and sign the template on macOS, then transfer the signed file to the iPhone:
+
+```sh
+python3 shortcuts/build.py Messages.unsigned.shortcut
+plutil -lint Messages.unsigned.shortcut
+shortcuts sign --mode anyone --input Messages.unsigned.shortcut --output Messages.local.shortcut
+```
+
+Open the installed Shortcut while the phone is unlocked. Set the HTTPS origin without a trailing slash and enter the ingest key without the `Bearer` prefix. Confirm that **Find Messages** uses the date window, has no result limit, and that **Repeat Each** receives the Messages output. Run it once with synthetic data before using personal messages. The full field, wire-format and device checklist is in the [Shortcut guide](shortcuts/README.md).
+
+To run every 30 minutes, create 48 daily **Time of Day** personal automations, one at each half-hour slot, and choose this Shortcut with **Run Immediately**. iOS does not provide a single native half-hour repeat trigger. Test two slots first and check the next window after a missed run.
+
 ## Messages API
 
 1. Fetch `GET /v1/messages/window` with the ingest key. Use `from` and `until` as the two date bounds. Keep the opaque `window` value with those results.
@@ -77,6 +93,6 @@ docker build -t icloud-mcp:smoke .
 ./scripts/smoke-image.sh icloud-mcp:smoke
 ```
 
-Set `TEST_DATABASE_URL` to a **disposable** PostgreSQL URL before running Go tests. The integration suite uses isolated schemas and the main entry-point test migrates the test database. Without it the database tests skip. Tests use Ginkgo, Gomega, gomock, synthetic JSON and a local TLS receiver. Run `go generate ./internal/messages` to regenerate the mock.
+Set `TEST_DATABASE_URL` to a **disposable** PostgreSQL URL before running Go tests. The integration suite uses isolated table prefixes and the main entry-point test migrates the test database. Without it the database tests skip. Tests use Ginkgo, Gomega, gomock, synthetic JSON and a local TLS receiver. Run `go generate ./internal/messages` to regenerate the mock.
 
 CI enforces more than 90% overall statement coverage and runs the container on native Linux AMD64 and ARM64 runners. The manual Release workflow accepts a semantic version or an automatic patch, minor or major bump. It validates the tag, runs checks, builds both images by digest, smoke-tests them, verifies the multi-platform manifest in GHCR and creates a GitHub release. The image uses a non-root user and a read-only filesystem. Replicas of the same deployment must share PostgreSQL, keys, event settings and clock synchronization.
