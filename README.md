@@ -35,13 +35,13 @@ The response counts parsed items, ignored items without sufficient identity, acc
 
 Follow the [Shortcut guide](shortcuts/README.md) to build or import the placeholder template, check the exported fields and configure personal automations. The phone initiates every upload. A half-hour cadence requires device automations. A notification can reach your callback after the next committed import. If a run is missed, the server asks for the missing range on the next run.
 
-The Shortcut can export the entire visible timeline, including private text, message identifiers, author and recipient contact details, conversation previews, referenced messages, links, locations, reactions and attachment metadata. The workflow does not upload binary content. Only use a trusted destination. Imported data is a first-observation archive. Later edits, deletions and read-state changes do not overwrite the original.
+The shared Shortcut filters on the phone before counting and paging. It sends tagged direct notifications from five-digit or 106-prefix numbers and optional exact short codes or landlines. The body can include one-time codes. Replace any older automation to apply these rules. Previously imported records remain accessible and the server API still supports custom clients.
 
 ## Shortcut setup
 
 The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the read client. The server does not log in to Apple or require a Mac after the Shortcut is signed.
 
-Download the signed, credential-free [Messages Shortcut](shortcuts/Messages.shortcut) and open it on the iPhone. During import, replace the placeholder HTTPS origin and ingest key in the two questions. The file contains no account, URL or personal data. If the direct download is blocked by the current iOS policy, build and sign the same template on macOS:
+Download the signed, credential-free [Messages Shortcut](shortcuts/Messages.shortcut) and open it on the iPhone. During import, replace the placeholder HTTPS origin and ingest key and set the optional number allowlist in the third question (default `OFF`). If the direct download is blocked by the current iOS policy, build and sign the same template on macOS:
 
 ```sh
 python3 shortcuts/build.py Messages.unsigned.shortcut

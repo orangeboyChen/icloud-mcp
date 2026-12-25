@@ -47,6 +47,24 @@ def dictionary(items):
     return {"WFSerializationType": "WFDictionaryFieldValue", "Value": {"WFDictionaryFieldValueItems": fields}}
 
 
+# ICU Match Text runs on the phone. A label in a quote or on line two is insufficient.
+TAG = r"^【(?![^\S\r\n]*】)[^】\r\n]+】"
+STANDARD = r"(?:[0-9]{5}|106[0-9]*)"
+SHORT = r"[0-9]{3,6}"
+LANDLINE = r"0[1-9][0-9]{8,10}"
+HANDLE = "(?:" + STANDARD + "|" + SHORT + "|" + LANDLINE + ")"
+OPEN_THREAD = r"\Asms://open\?groupid="
+DIRECT = OPEN_THREAD + HANDLE + r"\z"
+# A phone may display the same author number twice. A second distinct
+# number, a missing author, a named group or conflicting service fails closed.
+EVIDENCE = (OPEN_THREAD + "(" + HANDLE + r")\n\1\n\n(?:SMS;-;\1)?\n"
+            r"(?i:sms|短信)?\n\1(?:\r?\n\1)*\z")
+# Compare literal lines. Even a permissive list cannot expand HANDLE.
+ALLOWED = (OPEN_THREAD + "(?:" + STANDARD + r"\n[\s\S]*|(" + HANDLE +
+           r")\n(?:[0-9]+\r?\n)*\1(?:\r?\n[0-9]+)*)\z")
+UUID = r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}"
+
+
 def build():
     actions = []
 
@@ -59,11 +77,24 @@ def build():
         return add("is.workflow.actions." + name, **params)
 
     action("comment", WFCommentActionText=(
-        "Configure the next two Text actions privately. Use your HTTPS origin without a trailing slash "
-        "and the ingest key only. Run manually while unlocked first. This reads Messages and sends "
-        "text, dates, sender and participant contact details, conversation previews, locations, links, reactions, referenced text and attachment metadata to that server."))
+        "Configure the next three Text actions privately: HTTPS origin, ingest key and optional "
+        "allowlist (OFF or one exact number per line). Only tagged notifications from verified direct "
+        "threads qualify. Five-digit and 106-prefix codes are included automatically. "
+        "Eligible text may contain security codes. Check the destination and test with synthetic data first."))
     host = action("gettext", WFTextActionText=text(BASE))
     secret = action("gettext", WFTextActionText=text(KEY))
+    numbers = action("gettext", WFTextActionText=text("OFF"))
+
+    def normalize(value):
+        # Only normalize a complete mainland landline. Preserve line boundaries.
+        pattern = (r"(?m)^(?:\+86[ -]?(?:\(([1-9][0-9]{1,2})\)|([1-9][0-9]{1,2}))"
+                   r"|0([1-9][0-9]{1,2}))[ -]?([0-9]{3,4})[ -]?([0-9]{4})$")
+        step = action("text.replace", WFInput=value, WFReplaceTextFind=pattern,
+                      WFReplaceTextReplace="0$1$2$3$4$5", WFReplaceTextRegularExpression=True,
+                      WFReplaceTextCaseSensitive=True)
+        return output(step, "Updated Text")
+
+    listed = normalize(text(output(numbers, "Text")))
     headers = dictionary({"Authorization": text("Bearer ", output(secret, "Text"))})
 
     def address(endpoint):
@@ -89,7 +120,14 @@ def build():
                     "WFActionParameterFilterTemplates": [date_filter]}},
                 WFContentItemLimitEnabled=False, WFContentItemSortProperty="date",
                 WFContentItemSortOrder="Oldest First")
-    total = action("count", Input=attachment(output(found, "Messages")), WFCountType="Items")
+
+    def reset(name):
+        empty = action("nothing")
+        action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
+
+    # Explicit variables avoid implicit Repeat Results carrying rejected entities.
+    reset("Selected")
+    selected = {"Type": "Variable", "VariableName": "Selected"}
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
     loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
                   WFInput=attachment(output(found, "Messages")))
@@ -97,11 +135,13 @@ def build():
     def item(*names):
         return output(loop, "Repeat Item", *(field(name) for name in names))
 
-    def as_text(*names):
-        ref = item(*names)
-        ref["Aggrandizements"].append({"Type": "WFCoercionVariableAggrandizement",
-                                       "CoercionItemClass": "WFStringContentItem"})
-        return text(ref)
+    def coerce(kind):
+        return {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": kind}
+
+    string = coerce("WFStringContentItem")
+
+    def plain(*names):
+        return output(loop, "Repeat Item", *(field(name) for name in names), string)
 
     def condition(label, ref, comparison, **params):
         uid = str(uuid.uuid5(NAMESPACE, label)).upper()
@@ -112,115 +152,77 @@ def build():
     def close(uid):
         return action("conditional", GroupingIdentifier=uid, WFControlFlowMode=2)
 
-    # Keep the property and date renderer on the same Repeat Item token.
-    # This avoids depending on the output of a separate If action.
+    def matches(value, pattern):
+        match = action("text.match", text=value, WFMatchTextPattern=pattern, WFMatchTextCaseSensitive=True)
+        return output(match, "Matches")
+
+    def require_one(label, ref):
+        size = action("count", Input=attachment(ref), WFCountType="Items")
+        return condition(label, output(size, "Count"), 4, WFNumberValue=1)
+
+    # Project Body first. Only the original, untrimmed message text is tested.
+    body = action("gettext", WFTextActionText=text(plain("body")))
+    tag = matches(text(output(body, "Text")), TAG)
+    tagged = require_one("prefix", tag)
+
+    # A chat... URL fails before looking at any participant or author.
+    thread = action("gettext", WFTextActionText=text(output(
+        loop, "Repeat Item", field("conversation"), coerce("WFURLContentItem"), string)))
+    valid_url = require_one("thread-url", matches(text(output(thread, "Text")), OPEN_THREAD + r"[+()0-9 -]+\z"))
+    direct_url = action("text.replace", WFInput=text(output(thread, "Text")), WFReplaceTextFind=OPEN_THREAD,
+                        WFReplaceTextReplace="", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+    number = normalize(text(output(direct_url, "Updated Text")))
+    canonical = text("sms://open?groupid=", number)
+    normalized = action("gettext", WFTextActionText=canonical)
+    address_ok = require_one("direct-service", matches(text(output(normalized, "Text")), DIRECT))
+    single = require_one("one-recipient", item("conversation", "recipients"))
+
+    # The phone can render one number twice. Only identical repetitions pass.
+    # Never search Contacts or derive identity from text supplied in the body.
+    phones = output(loop, "Repeat Item", field("author"), field("person"),
+                    coerce("WFContactContentItem"),
+                    {"Type": "WFPropertyVariableAggrandizement", "PropertyName": "Phone Numbers"}, string)
+    display = normalize(text(plain("conversation", "displayName")))
+    proof = text(output(normalized, "Text"), "\n", display, "\n",
+                 plain("conversation", "conversationName"), "\n", plain("conversation", "conversationGUID"),
+                 "\n", plain("service"), "\n", normalize(text(phones)))
+    verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
+    allowed = require_one("authorized", matches(text(output(normalized, "Text"), "\n", listed), ALLOWED))
+
+    # Only these two restricted ID projections and the validated direct thread
+    # may reach the optional server metadata. Do not serialize a Message entity.
     message_date = output(loop, "Repeat Item", field("date"), {
         "Type": "WFDateFormatVariableAggrandizement",
         "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
     })
 
-    def project_list(path, columns):
-        # Encode projections individually so display labels containing commas,
-        # quotes or newlines cannot change the array boundaries.
-        uid = str(uuid.uuid5(NAMESPACE, ".".join(path))).upper()
-        each = action("repeat.each", GroupingIdentifier=uid, WFControlFlowMode=0,
-                      WFInput=attachment(item(*path)))
-
-        def value(*steps):
-            return text(output(each, "Repeat Item 2", *steps))
-
-        entry = action("dictionary", WFItems=dictionary({k: value(*steps) for k, steps in columns.items()}))
-        action("gettext", WFTextActionText=text(output(entry, "Dictionary")))
-        results = action("repeat.each", GroupingIdentifier=uid, WFControlFlowMode=2)
-        joined = action("text.combine", text=attachment(output(results, "Repeat Results")), WFTextSeparator="New Lines")
-        return text(output(joined, "Combined Text"))
-
-    def coerce(kind):
-        return {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": kind}
-
-    def contact(*path):
-        # Only use the person supplied with this result. Never search Contacts.
-        return {key: text(output(loop, "Repeat Item", *(field(k) for k in path), field("person"),
-                                 *steps)) for key, steps in person_fields.items()}
-
-    string = coerce("WFStringContentItem")
-    person_fields = {"display": [string]}
-    for key, prop in [("phones", "Phone Numbers"), ("emails", "Email Addresses")]:
-        person_fields[key] = [coerce("WFContactContentItem"),
-                              {"Type": "WFPropertyVariableAggrandizement", "PropertyName": prop}, string]
-    file_fields = {key: [coerce("WFGenericFileContentItem"),
-                         {"Type": "WFPropertyVariableAggrandizement", "PropertyName": prop}, string]
-                   for key, prop in [("name", "Name"), ("extension", "File Extension"), ("size", "File Size")]}
-
-    # Cap optional excerpts before escaping them twice. A full-size text
-    # message is still exported as the primary body when it is the repeat item.
-    def excerpt(*path):
-        match = action("text.match", text=as_text(*path), WFMatchTextPattern=r"(?s)\A.{0,1024}")
-        return text(output(match, "Matches"))
-
-    reference = {k: as_text("referencedMessage", k)
-                 for k in ("GUID", "transferGUID", "messageType", "subject", "date")}
-    reference["body"] = excerpt("referencedMessage", "body")
-    conversation = {k: as_text("conversation", k) for k in (
-        "conversationGUID", "conversationName", "displayName", "dateLastActive")}
-    conversation["previewText"] = excerpt("conversation", "previewText")
-
-    props = {name: as_text(name) for name in (
-        "GUID", "transferGUID", "messageType", "subject", "service", "messageEffect",
-        "reaction", "notificationIdentifier")}
-    props.update({
-        "author": dictionary(contact("author")),
-        "isRead": as_text("isRead"),
-        "attributes": project_list(("attributes",), {"value": [string]}),
-        "referencedGUID": as_text("referencedMessage", "GUID"),
-        "referencedMessage": dictionary(reference),
-        "attachments": project_list(("attachments",), file_fields),
-        "audioMessage": project_list(("audioMessage",), file_fields),
-        "customAttachments": project_list(("customAttachments",), {
-            k: [field(k), string] for k in ("sourceName", "description")}),
-        "locations": project_list(("locations",), {"place": [string]}),
-        "links": project_list(("links",), {"url": [coerce("WFURLContentItem"), string]}),
-        "recipients": project_list(("conversation", "recipients"), {
-            k: [field("person"), *steps] for k, steps in person_fields.items()}),
-        "conversationAttributes": project_list(("conversation", "attributes"), {"value": [string]}),
-        # Project the entity itself, never the body or an embedded link.
-        "messageURL": text(output(loop, "Repeat Item", coerce("WFURLContentItem"), string)),
-        # A conversation URL can carry the original groupid when the GUID is blank.
-        "conversationURL": text(output(loop, "Repeat Item", field("conversation"),
-                                       coerce("WFURLContentItem"), string)),
-        "conversation": dictionary(conversation),
-        "conversationIsRead": as_text("conversation", "isRead"),
-    })
-    # Keep metadata as a dictionary so its JSON does not incur another layer of escaping.
+    guid = matches(text(plain("GUID")), r"\A" + UUID + r"\z")
+    message_url = matches(text(output(loop, "Repeat Item", coerce("WFURLContentItem"), string)),
+                          r"\Asms://open\?message-guid=" + UUID + r"\z")
     record = action("dictionary", WFItems=dictionary({
         "date": text(message_date),
-        "body": as_text("body"),
-        "sender": as_text("author"),
-        "properties": dictionary(props),
+        "body": text(output(body, "Text")),
+        "properties": dictionary({
+            "conversationURL": text(output(normalized, "Text")),
+            "GUID": text(guid),
+            "messageURL": text(message_url),
+        }),
     }))
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
-    # Only match generated ASCII keys at object boundaries. JSON escapes quotes
-    # in body text and JSON-lines values, so neither can mimic a member here.
-    # Nested projections contain only text. A missing referenced message can
-    # therefore be dropped as a unit without touching an attachment list.
-    key = r'\s*"[A-Za-z_][A-Za-z0-9_]*"\s*:\s*'
-    blank = r'(?:""|null)'
-    # Two fixed levels: record -> properties -> optional dictionary. No
-    # recursive pattern or unescaping of strings supplied by the phone.
-    for _ in range(2):
-        member = key + blank + r'\s*'
-        empty_object = r'\{\s*(?:' + member + r'(?:,' + member + r')*)?\}'
-        blank = '(?:' + blank + '|' + empty_object + ')'
-    member = key + blank + r'\s*'
-    # First remove empty members with a following comma. Then remove the last
-    # empty member with its preceding comma, or leave {} for a singleton.
-    compact = output(serialized, "Text")
-    for pattern in (r'(?<=[{,])' + member + ',', r'(?:,|(?<=\{))' + member + r'(?=\})'):
-        step = action("text.replace", WFInput=text(compact), WFReplaceTextFind=pattern,
-                      WFReplaceTextReplace="", WFReplaceTextRegularExpression=True,
-                      WFReplaceTextCaseSensitive=True)
-        compact = output(step, "Updated Text")
-    action("appendvariable", WFVariableName="Page", WFInput=attachment(compact))
+    action("appendvariable", WFVariableName="Selected", WFInput=attachment(output(serialized, "Text")))
+    for gate in (allowed, verified, single, address_ok, valid_url, tagged):
+        close(gate)
+    action("nothing")
+    action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
+
+    # Count only the allowed dictionaries, then page this exact list in order.
+    total = action("count", Input=attachment(selected), WFCountType="Items")
+    nonempty = condition("nonempty", output(total, "Count"), 2, WFNumberValue=0)
+    reset("Page")
+    pages = str(uuid.uuid5(NAMESPACE, "notification-pages")).upper()
+    accepted = action("repeat.each", GroupingIdentifier=pages, WFControlFlowMode=0,
+                      WFInput=attachment(selected))
+    action("appendvariable", WFVariableName="Page", WFInput=attachment(output(accepted, "Repeat Item")))
     page = {"Type": "Variable", "VariableName": "Page"}
     size = action("count", Input=attachment(page), WFCountType="Items")
 
@@ -236,16 +238,16 @@ def build():
     # Bound the doubly escaped JSON even for large text fields. A missed page
     # causes the next cumulative position check to fail on the server.
     full = condition("full", output(size, "Count"), 4, WFNumberValue=4)
-    send_page(size, output(loop, "Repeat Index"))
-    empty = action("nothing")
-    action("setvariable", WFVariableName="Page", WFInput=attachment(output(empty, "Nothing")))
+    send_page(size, output(accepted, "Repeat Index"))
+    reset("Page")
     close(full)
     action("nothing")
-    action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
+    action("repeat.each", GroupingIdentifier=pages, WFControlFlowMode=2)
     remaining = action("count", Input=attachment(page), WFCountType="Items")
     tail = condition("tail", output(remaining, "Count"), 2, WFNumberValue=0)
     send_page(remaining, output(total, "Count"))
     close(tail)
+    close(nonempty)
     zero = condition("empty", output(total, "Count"), 4, WFNumberValue=0)
     action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
            WFHTTPBodyType="JSON", WFJSONValues=dictionary({
@@ -264,6 +266,8 @@ def build():
              "Text": "HTTPS origin without a trailing slash", "DefaultValue": BASE},
             {"ActionIndex": 2, "Category": "Parameter", "ParameterKey": "WFTextActionText",
              "Text": "Ingest API key only (stored as text on this device)", "DefaultValue": KEY},
+            {"ActionIndex": 3, "Category": "Parameter", "ParameterKey": "WFTextActionText",
+             "Text": "Optional allowlist: OFF or one exact short code or landline per line", "DefaultValue": "OFF"},
         ],
     }
 

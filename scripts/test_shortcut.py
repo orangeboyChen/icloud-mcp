@@ -33,7 +33,7 @@ class ShortcutTest(unittest.TestCase):
 
     def test_only_the_placeholder_destination_and_ingest_key(self):
         questions = self.template["WFWorkflowImportQuestions"]
-        self.assertEqual(len(questions), 2)
+        self.assertEqual(len(questions), 3)
         self.assertTrue(questions[0]["DefaultValue"].endswith(".invalid"))
         self.assertIn("INGEST", questions[1]["DefaultValue"])
         for q in questions:
@@ -41,8 +41,7 @@ class ShortcutTest(unittest.TestCase):
             self.assertEqual(config[q["ParameterKey"]]["Value"]["string"], q["DefaultValue"])
         self.assertNotIn("MCP_API_KEY", str(self.template))
         self.assertNotIn("WFWorkflowTriggers", self.template)
-        self.assertEqual([v for v in children(self.template) if isinstance(v,str) and "://" in v],
-                         [questions[0]["DefaultValue"]]*2)
+        self.assertEqual(questions[2]["DefaultValue"], "OFF")
 
     def test_variable_links_and_device_properties(self):
         seen = set()
@@ -61,12 +60,9 @@ class ShortcutTest(unittest.TestCase):
                     self.assertEqual(ref["string"][i], "\ufffc")
             self.assertNotIn(args["UUID"], seen)
             seen.add(args["UUID"])
-        self.assertEqual(properties, set("""date body author conversation conversationGUID GUID transferGUID
-            messageType isRead attributes subject service messageEffect reaction notificationIdentifier
-            referencedMessage attachments customAttachments locations audioMessage links recipients person
-            sourceName description conversationName displayName previewText dateLastActive
-            Name""".split())
-            | {"Phone Numbers","Email Addresses","File Extension","File Size"})
+        self.assertEqual(properties, {"date", "body", "author", "person", "Phone Numbers",
+                                      "GUID", "conversation", "recipients", "displayName",
+                                      "conversationGUID", "conversationName", "service"})
 
     def test_find_and_wire_shape(self):
         by_name = [(a["WFWorkflowActionIdentifier"], a["WFWorkflowActionParameters"]) for a in self.actions]
@@ -80,129 +76,155 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual([get["WFHTTPMethod"],post["WFHTTPMethod"]],["GET","POST"])
         self.assertEqual(get["WFHTTPHeaders"],post["WFHTTPHeaders"])
         self.assertEqual(post["WFHTTPBodyType"],"JSON")
-        self.assertEqual([p["WFControlFlowMode"] for name,p in by_name if name.endswith(".repeat.each")],[0]+[0,2]*8+[2])
+        self.assertEqual([p["WFControlFlowMode"] for name,p in by_name if name.endswith(".repeat.each")],[0, 2, 0, 2])
         def keys(value):
             return {x["WFKey"]["Value"]["string"] for x in value["Value"]["WFDictionaryFieldValueItems"]}
         self.assertEqual(keys(post["WFJSONValues"]),{"count","records","window","end","total"})
         self.assertEqual(keys(tail["WFJSONValues"]),keys(post["WFJSONValues"]))
         self.assertEqual(keys(empty["WFJSONValues"]),{"count","records","window"})
         *_, record = [p for name,p in by_name if name.endswith(".dictionary") and "WFItems" in p]
-        self.assertEqual(keys(record["WFItems"]),{"date","body","sender","properties"})
-        self.assertEqual(set(keys(record["WFItems"])),set(json.loads((ROOT/"shortcuts/example.json").read_text())["messages"][0]))
+        self.assertEqual(keys(record["WFItems"]), {"date", "body", "properties"})
 
-    def test_conversation_url_is_projected_from_the_conversation_entity(self):
-        record = [a["WFWorkflowActionParameters"]["WFItems"] for a in self.actions
-                  if a["WFWorkflowActionIdentifier"].endswith(".dictionary")
-                  and "WFItems" in a["WFWorkflowActionParameters"]][-1]
-        items = record["Value"]["WFDictionaryFieldValueItems"]
-        props = next(f for f in items if f["WFKey"]["Value"]["string"] == "properties")
-        self.assertEqual(props["WFItemType"], 1)
-        fields = props["WFValue"]["Value"]["WFDictionaryFieldValueItems"]
-        message = next(f for f in fields if f["WFKey"]["Value"]["string"] == "messageURL")
-        entity, = message["WFValue"]["Value"]["attachmentsByRange"].values()
-        self.assertEqual(entity["OutputName"], "Repeat Item")
-        self.assertEqual([step["CoercionItemClass"] for step in entity["Aggrandizements"]],
-                         ["WFURLContentItem", "WFStringContentItem"])
-        nested = next(f for f in fields if f["WFKey"]["Value"]["string"] == "conversation")
-        members = nested["WFValue"]["Value"]["WFDictionaryFieldValueItems"]
-        guid = next(f for f in members if f["WFKey"]["Value"]["string"] == "conversationGUID")
-        token, = guid["WFValue"]["Value"]["attachmentsByRange"].values()
-        self.assertEqual([step["PropertyName"] for step in token["Aggrandizements"][:-1]],
-                         ["conversation", "conversationGUID"])
-        url = next(f for f in fields if f["WFKey"]["Value"]["string"] == "conversationURL")
-        ref, = url["WFValue"]["Value"]["attachmentsByRange"].values()
-        prop, url_type, text_type = ref["Aggrandizements"]
-        self.assertEqual(prop["PropertyName"], "conversation")
-        self.assertEqual(url_type["CoercionItemClass"], "WFURLContentItem")
-        self.assertEqual(text_type["CoercionItemClass"], "WFStringContentItem")
+    def test_rules(self):
+        def accepted(handle, label="【Fixture】text", listed="OFF", **extra):
+            return bool(simulate(self.actions, [fixture(handle, label, **extra)], listed)[0]["records"])
 
-    def test_sparse_records_before_paging(self):
-        def params(suffix):
-            return [a["WFWorkflowActionParameters"] for a in self.actions
-                    if a["WFWorkflowActionIdentifier"].endswith("." + suffix)]
+        for code in ("78901", "90001", "10600000000"):
+            self.assertTrue(accepted(code))
+        local = "01200000000"
+        international = "+86 (12) 0000 0000"
+        self.assertTrue(accepted(local, listed="123\n" + international, phone=international))
+        self.assertTrue(accepted(international, listed=local))
+        self.assertTrue(accepted("123", listed="123"))
+        self.assertFalse(accepted(local, "【Fixture银行】text"))
+        for code in ("", "123", "9000000", "chat12345", "13100000000", local):
+            self.assertFalse(accepted(code, listed="13100000000\n012000000001"))
+        for label in ("", "【】", "【 】", "text【Fixture】", "\n【Fixture】", "[Fixture]", " 【Fixture】"):
+            self.assertFalse(accepted("78901", label))
+        for extra in (dict(phone=""), dict(phone="99999"), dict(phone="78901\n12345"),
+                      dict(service="iMessage"), dict(recipients=[]), dict(recipients=[1, 2]),
+                      dict(display=""), dict(name="Group"), dict(guid="SMS;+;chat000")):
+            self.assertFalse(accepted("78901", **extra))
 
-        replacements = params("text.replace")
-        self.assertEqual(len(replacements), 2)
-        previous = params("gettext")[-1]["UUID"]
-        for step in replacements:
-            ref, = step["WFInput"]["Value"]["attachmentsByRange"].values()
-            self.assertEqual(ref["OutputUUID"], previous)
-            self.assertTrue(step["WFReplaceTextRegularExpression"])
-            self.assertTrue(step["WFReplaceTextCaseSensitive"])
-            self.assertEqual(step["WFReplaceTextReplace"], "")
-            previous = step["UUID"]
-        self.assertEqual(params("appendvariable")[-1]["WFInput"]["Value"]["OutputUUID"], previous)
+    def test_filtered_pages(self):
+        for n in (0, 1, 3, 4, 5, 8, 9):
+            bodies = [f"【Fixture】{i}" for i in range(n)]
+            rows = [fixture("78901", "excluded")]
+            for body in bodies:
+                rows.extend([fixture("78901", body), fixture("123", "【Fixture】excluded")])
+            posts = simulate(self.actions, rows, "OFF")
+            if not n:
+                self.assertEqual(posts, [{"count": "0", "records": "", "window": "fixture"}])
+                continue
+            self.assertEqual(len(posts), (n + 3) // 4)
+            for i, post in enumerate(posts):
+                records = [json.loads(line) for line in post["records"].splitlines()]
+                self.assertEqual([r["body"] for r in records], bodies[i*4:i*4+4])
+                self.assertEqual((post["count"], post["end"], post["total"]),
+                                 (str(len(records)), str(min(n, i*4+4)), str(n)))
+                for row in records:
+                    self.assertEqual(row["properties"], {"conversationURL": "sms://open?groupid=78901",
+                                                         "GUID": "", "messageURL": ""})
 
-        def compact(record, indent):
-            raw = json.dumps(record, ensure_ascii=False, indent=indent)
-            for step in replacements:
-                raw = re.sub(step["WFReplaceTextFind"], step["WFReplaceTextReplace"], raw)
-            return json.loads(raw)
 
-        for indent in [None, 2]:
-            for bits in range(16):
-                keys = ("date", "body", "sender", "conversation_id")
-                row = {k: k if bits & (1 << i) else "" for i, k in enumerate(keys)}
-                expected = {k: v for k, v in row.items() if v}
-                self.assertEqual(compact(row, indent), expected)
-            blank = {"author": {"display": "", "emails": ""}, "GUID": None,
-                     "referencedMessage": {"date": "", "body": ""}}
-            self.assertEqual(compact({"date": "", "properties": blank, "body": "ok"}, indent),
-                             {"body": "ok"})
-            recipients = json.dumps({"display": 'abc, "test":""', "emails": ""})
-            body = '🍊 {\n"GUID":"","body":null} ' + recipients + ' \\'
-            properties = {"GUID":"", "service":None, "isRead":False, "size":0, "subject":" ",
-                          "author":{"display":"fixture","phones":"","emails":""},
-                          "recipients":recipients,"referencedMessage":{"body":"","date":""},
-                          "attachments":'{"name":"fixture.png","size":0}', "reaction":""}
-            row = {"sender":"", "properties":properties, "body":body,"conversation_id":""}
-            self.assertEqual(compact(row, indent), {"body":body, "properties":{
-                "isRead":False, "size":0, "subject":" ", "author":{"display":"fixture"},
-                "recipients":recipients, "attachments":properties["attachments"]}})
-            row["body"] = ""
-            self.assertEqual(compact(row, indent)["properties"]["attachments"], properties["attachments"])
+def fixture(handle, body, *, phone=None, display=None, recipients=None, name="", guid="", service=""):
+    return {"body": body, "service": service,
+            "author": {"person": {"Phone Numbers": handle if phone is None else phone}},
+            "conversation": {"url": "sms://open?groupid=" + handle, "conversationGUID": guid,
+                             "recipients": [1] if recipients is None else recipients,
+                             "conversationName": name, "displayName": handle if display is None else display}}
 
-    def test_escaped_pages_and_metadata_excerpts(self):
-        matches = [a["WFWorkflowActionParameters"] for a in self.actions
-                   if a["WFWorkflowActionIdentifier"].endswith(".text.match")]
-        self.assertEqual(len(matches), 2)
-        for match in matches:
-            self.assertEqual(match["WFMatchTextPattern"], r"(?s)\A.{0,1024}")
-        limit = next(a["WFWorkflowActionParameters"]["WFNumberValue"] for a in self.actions
-                     if a["WFWorkflowActionIdentifier"].endswith(".conditional"))
-        for ch in ('\\', '"', '\n', '\x01', '🍊'):
-            body = ch * ((128 << 10) // len(ch.encode()))
-            record = json.dumps({"body": body, "properties": "x" * (64 << 10)},ensure_ascii=False)
-            envelope = json.dumps({"records": "\n".join([record]*limit)},ensure_ascii=False)
-            self.assertLess(len(envelope.encode()), 8 << 20)
 
-    def test_nullable_projection_and_ordered_pages(self):
-        def params(name):
-            return [(i,a["WFWorkflowActionParameters"]) for i,a in enumerate(self.actions)
-                    if a["WFWorkflowActionIdentifier"].endswith("."+name)]
+def simulate(actions, messages, listed):
+    """Exercise the emitted graph with synthetic projections and in-memory HTTP sinks."""
+    outputs, variables, posts = {}, {}, []
+    graph = [(a["WFWorkflowActionIdentifier"].split("actions.")[-1], a["WFWorkflowActionParameters"])
+             for a in actions]
+    ends = {p["GroupingIdentifier"]: i for i, (_, p) in enumerate(graph) if p.get("WFControlFlowMode") == 2}
 
-        (start,loop),*_,(end,_) = params("repeat.each")
-        self.assertFalse(params("format.date"))
-        _, record = params("dictionary")[-1]
-        fields = record["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
-        date = next(f for f in fields if f["WFKey"]["Value"]["string"] == "date")
-        ref, = date["WFValue"]["Value"]["attachmentsByRange"].values()
-        self.assertEqual(ref["OutputUUID"], loop["UUID"])
-        self.assertEqual(ref["OutputName"], "Repeat Item")
-        prop, render = ref["Aggrandizements"]
-        self.assertEqual(prop["PropertyName"], "date")
-        self.assertEqual(render["Type"], "WFDateFormatVariableAggrandizement")
-        self.assertEqual(render["WFDateFormatStyle"], "ISO 8601")
-        self.assertTrue(render["WFISO8601IncludeTime"])
-        self.assertEqual(params("conditional")[0][1]["WFNumberValue"], 4)
-        (_,total),(i,size),(j,tail) = params("count")
-        (_,get),(send,full),(finish,rest),(_,zero) = params("downloadurl")
-        self.assertTrue(i < send < params("setvariable")[0][0] < end < j < finish)
-        for post,count,position in [(full,size,loop),(rest,tail,total)]:
-            items=post["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
-            refs={x["WFKey"]["Value"]["string"]:next(iter(x["WFValue"]["Value"]["attachmentsByRange"].values())) for x in items}
-            self.assertEqual(refs["total"]["OutputUUID"],total["UUID"])
-            self.assertEqual(refs["end"]["OutputUUID"],position["UUID"])
-            self.assertEqual(refs["count"]["OutputUUID"],count["UUID"])
-        for _,combine in params("text.combine")[-2:]:
-            self.assertEqual(combine["text"]["Value"],size["Input"]["Value"])
+    def resolve(ref):
+        if ref["Type"] == "Variable":
+            return variables[ref["VariableName"]]
+        value = outputs[ref["OutputUUID"]]
+        if ref["OutputName"] == "Repeat Index":
+            return value[0]
+        if ref["OutputName"] == "Repeat Item":
+            value = value[1]
+        for prop in ref.get("Aggrandizements", []):
+            if "PropertyName" in prop:
+                value = value.get(prop["PropertyName"], "")
+            elif prop.get("CoercionItemClass") == "WFURLContentItem":
+                value = value.get("url", "")
+            elif "DictionaryKey" in prop:
+                value = value[prop["DictionaryKey"]]
+        return value
+
+    def render(token):
+        data = token["Value"]
+        if "WFDictionaryFieldValueItems" in data:
+            return {render(f["WFKey"]): render(f["WFValue"]) for f in data["WFDictionaryFieldValueItems"]}
+        if "string" not in data:
+            return resolve(data)
+        result = data["string"]
+        refs = data.get("attachmentsByRange", {})
+        for key in sorted(refs, key=lambda k: int(k[1:].split(",")[0])):
+            ref = refs[key]
+            value = resolve(ref)
+            if isinstance(value, dict):
+                value = json.dumps(value)
+            if isinstance(value, list):
+                value = "\n".join(value)
+            result = result.replace("\ufffc", str(value), 1)
+        return result
+
+    def run(begin, stop):
+        i = begin
+        while i < stop:
+            kind, p = graph[i]
+            uid = p["UUID"]
+            value = []
+            if kind in ("repeat.each", "conditional"):
+                end = ends[p["GroupingIdentifier"]]
+                if kind == "repeat.each":
+                    for index, item in enumerate(render(p["WFInput"]), 1):
+                        outputs[uid] = (index, item)
+                        run(i + 1, end)
+                else:
+                    left = render(p["WFInput"]["Variable"])
+                    right = p["WFNumberValue"]
+                    if {4: left == right, 2: left > right}[p["WFCondition"]]:
+                        run(i + 1, end)
+                i = end
+            elif kind.endswith(".MessageEntity"):
+                value = messages
+            elif kind == "gettext":
+                value = listed if i == 3 else render(p["WFTextActionText"])
+            elif kind == "text.match":
+                value = re.findall(p["WFMatchTextPattern"].replace(r"\z", r"\Z"), render(p["text"]))
+            elif kind == "text.replace":
+                replacement = re.sub(r"\$(\d)", r"\\g<\1>", p["WFReplaceTextReplace"])
+                value = re.sub(p["WFReplaceTextFind"], replacement, render(p["WFInput"]))
+            elif kind == "count":
+                value = len(render(p["Input"]))
+            elif kind == "setvariable":
+                variables[p["WFVariableName"]] = render(p["WFInput"])
+            elif kind == "appendvariable":
+                variables[p["WFVariableName"]].append(render(p["WFInput"]))
+            elif kind == "dictionary":
+                value = render(p["WFItems"])
+            elif kind == "text.combine":
+                value = "\n".join(render(p["text"]))
+            elif kind == "downloadurl":
+                if p["WFHTTPMethod"] == "POST":
+                    posts.append(render(p["WFJSONValues"]))
+                else:
+                    value = {"window": "fixture"}
+            elif kind == "detect.dictionary":
+                value = render(p["WFInput"])
+            elif kind not in ("comment", "nothing", "date"):
+                raise AssertionError(kind)
+            outputs[uid] = value
+            i += 1
+
+    run(0, len(graph))
+    return posts
