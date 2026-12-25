@@ -27,6 +27,9 @@ func metadata(raw []byte) (map[string]any, error) {
 	if decodeStrict(raw, &props) != nil {
 		return nil, errInvalid
 	}
+	if props == nil {
+		return nil, nil
+	}
 	for _, key := range []string{"attachments", "audioMessage", "customAttachments", "links", "locations", "recipients", "attributes", "conversationAttributes"} {
 		if value, ok := props[key].(string); ok {
 			var list []any
@@ -140,7 +143,7 @@ func project(f *Fields) error {
 	return nil
 }
 
-// Only a concrete media projection can disambiguate a date-only row.
+// Include media projections in textless fallback IDs, excluding mutable read state.
 func mediaIdentity(props map[string]any) map[string]any {
 	files := map[string]any{}
 	for _, key := range []string{"attachments", "customAttachments", "audioMessage", "links", "locations"} {

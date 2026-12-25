@@ -330,6 +330,41 @@ var _ = Describe("PostgreSQL import", func() {
 		_, err = s.window(canceled, now)
 		Expect(err).To(HaveOccurred())
 	})
+	It("accepts absent, null and empty Shortcut properties", func(ctx SpecContext) {
+		w, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		for i, variant := range []string{"", `,"properties":null`, `,"properties":"null"`, `,"properties":""`, `,"properties":{}`, `,"properties":"{}"`} {
+			record := fmt.Sprintf(`{"source_id":"fixture-%d"%s}`, i, variant)
+			ack, err := s.save(ctx, []byte(encode(batch{Window: w.Token, Count: "1", Records: &record})), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ack.Inserted).To(Equal(1))
+		}
+	})
+	It("distinguishes simultaneous media from the same peer across repeated scans", func(ctx SpecContext) {
+		now := time.Now().UTC()
+		for i, expected := range []int{6, 0} {
+			w, err := s.window(ctx, now.Add(time.Duration(i)*time.Hour))
+			Expect(err).NotTo(HaveOccurred())
+			records := []string{}
+			for _, peer := range []string{"sender", "conversation_id"} {
+				for _, props := range []map[string]any{
+					{"attachments": []any{map[string]any{"name": "fixture.png"}}},
+					{"customAttachments": []any{map[string]any{"description": "fixture sticker"}}},
+					{}, {},
+				} {
+					props["isRead"] = i == 1
+					record := map[string]any{"date": now.Truncate(time.Second), "body": "", "properties": encode(props)}
+					record[peer] = "synthetic"
+					records = append(records, encode(record))
+				}
+			}
+			lines := strings.Join(records, "\n")
+			ack, err := s.save(ctx, []byte(encode(batch{Window: w.Token, Count: "8", Records: &lines})), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ack.Received).To(Equal(8))
+			Expect(ack.Inserted).To(Equal(expected))
+		}
+	})
 	It("round trips bounded synthetic entity properties through JSONB and MCP", func(ctx SpecContext) {
 		w, err := s.window(ctx, time.Now())
 		Expect(err).NotTo(HaveOccurred())

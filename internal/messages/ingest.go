@@ -140,9 +140,9 @@ func normalize(f Fields) (Message, error) {
 			if f.Body == "" || !hasPeer {
 				return Message{}, errIdentity
 			}
-		} else if f.Body == "" && !hasPeer {
+		} else if f.Body == "" {
 			stable.Properties = mediaIdentity(f.Properties)
-			if len(stable.Properties) == 0 {
+			if !hasPeer && len(stable.Properties) == 0 {
 				return Message{}, errIdentity
 			}
 		}
