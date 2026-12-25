@@ -4,7 +4,8 @@ Use one authorized iPhone per database. The template sends matching text message
 
 ## Install
 
-1. On a Mac, build the unsigned template and sign it with Apple's CLI. The inputs are deterministic and use an invalid destination and a placeholder. Build and sign **before** entering a key. Transfer the signed `Messages.shortcut` by AirDrop or Files and open it on iPhone. The service has no runtime dependency on the signing Mac.
+1. Download the signed, credential-free [`Messages.shortcut`](Messages.shortcut) file from this repository and open it on the iPhone. Answer the two import questions with your HTTPS origin without a trailing slash and the dedicated **ingest** API key without `Bearer`. The published file contains only an invalid placeholder destination and placeholder key. Never commit or share a configured copy.
+2. If iOS blocks a downloaded shortcut, build and sign the same template on macOS. The service has no runtime dependency on the signing Mac.
 
    ```sh
    python3 shortcuts/build.py Messages.unsigned.shortcut
@@ -12,7 +13,7 @@ Use one authorized iPhone per database. The template sends matching text message
    shortcuts sign --mode anyone --input Messages.unsigned.shortcut --output Messages.local.shortcut
    ```
 
-2. Answer the two import questions. Set the base HTTPS origin without a trailing slash, then the dedicated **ingest** API key, without `Bearer`. Review the first two Text actions before running. The key is visible in your private copy and can sync with your Shortcuts library. Never share a configured copy. Use a trusted HTTPS endpoint with no redirects.
+3. Review the first two Text actions before running. Use a trusted HTTPS endpoint with no redirects. Open the installed Shortcut while unlocked and review the Messages, sharing and network permissions.
 3. Open the editor and confirm that **Find Messages** belongs to Messages. Check that **Date is between** the two Date actions, the result limit is off, and Repeat Each uses the Messages output. Check the field table below. A missing action, unresolved parameter or unexpected field is a reason to stop and repair the template first.
 4. Run once while unlocked. Review Messages, sharing and network permissions on the phone. Check the server response by temporarily removing the last Nothing action or inspecting the counts through MCP. Verify a second overlapping run adds zero duplicates. A locked phone, a first-run privacy prompt, a network interruption, a device restart or an OS update can delay or prevent a run.
 
