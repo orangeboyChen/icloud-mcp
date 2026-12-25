@@ -55,10 +55,14 @@ LANDLINE = r"0[1-9][0-9]{8,10}"
 HANDLE = "(?:" + STANDARD + "|" + SHORT + "|" + LANDLINE + ")"
 OPEN_THREAD = r"\Asms://open\?groupid="
 DIRECT = OPEN_THREAD + HANDLE + r"\z"
-# A phone may display the same author number twice. A second distinct
-# number, a missing author, a named group or conflicting service fails closed.
-EVIDENCE = (OPEN_THREAD + "(" + HANDLE + r")\n\1\n\n(?:SMS;-;\1)?\n"
-            r"(?i:sms|短信)?\n\1(?:\r?\n\1)*\z")
+# Proof lines: canonical URL, recipient count, display, name, GUID, service,
+# author phones. Every present identity must agree. Without a recipient count,
+# insist on a direct SMS GUID or explicit SMS service plus a matching display.
+SMS = r"(?i:sms|短信)"
+EVIDENCE = (OPEN_THREAD + "(" + HANDLE + r")\n"
+            r"(?:1\n(?=\1\n|\n\nSMS;-;\1\n|\n\n\n[^\n]*\n\1)"
+            r"|0\n(?=\1?\n\nSMS;-;\1\n|\1\n\n\n" + SMS + r"\n))"
+            r"\1?\n\n(?:SMS;-;\1)?\n" + SMS + r"?\n(?:\1(?:\r?\n\1)*)?\z")
 # Compare literal lines. Even a permissive list cannot expand HANDLE.
 ALLOWED = (OPEN_THREAD + "(?:" + STANDARD + r"\n[\s\S]*|(" + HANDLE +
            r")\n(?:[0-9]+\r?\n)*\1(?:\r?\n[0-9]+)*)\z")
@@ -77,13 +81,15 @@ def build():
         return add("is.workflow.actions." + name, **params)
 
     action("comment", WFCommentActionText=(
-        "Configure the next three Text actions privately: HTTPS origin, ingest key and optional "
-        "allowlist (OFF or one exact number per line). Only tagged notifications from verified direct "
+        "Configure the next four Text actions privately: HTTPS origin, ingest key and optional "
+        "allowlist (OFF or one exact number per line) and local diagnostics (ON for manual runs). Only tagged notifications from verified direct "
         "threads qualify. Five-digit and 106-prefix codes are included automatically. "
         "Eligible text may contain security codes. Check the destination and test with synthetic data first."))
     host = action("gettext", WFTextActionText=text(BASE))
     secret = action("gettext", WFTextActionText=text(KEY))
     numbers = action("gettext", WFTextActionText=text("OFF"))
+
+    diagnostics = action("gettext", WFTextActionText=text("OFF"))
 
     def normalize(value):
         # Only normalize a complete mainland landline. Preserve line boundaries.
@@ -126,7 +132,8 @@ def build():
         action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    reset("Selected")
+    for bucket in ("Prefix", "Excluded", "Ambiguous", "Selected"):
+        reset(bucket)
     selected = {"Type": "Variable", "VariableName": "Selected"}
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
     loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
@@ -160,6 +167,12 @@ def build():
         size = action("count", Input=attachment(ref), WFCountType="Items")
         return condition(label, output(size, "Count"), 4, WFNumberValue=1)
 
+    def reject_else(gate, bucket):
+        action("conditional", GroupingIdentifier=gate, WFControlFlowMode=1)
+        marker = action("gettext", WFTextActionText=text("1"))
+        action("appendvariable", WFVariableName=bucket, WFInput=attachment(output(marker, "Text")))
+        close(gate)
+
     # Project Body first. Only the original, untrimmed message text is tested.
     body = action("gettext", WFTextActionText=text(plain("body")))
     tag = matches(text(output(body, "Text")), TAG)
@@ -168,6 +181,7 @@ def build():
     # A chat... URL fails before looking at any participant or author.
     thread = action("gettext", WFTextActionText=text(output(
         loop, "Repeat Item", field("conversation"), coerce("WFURLContentItem"), string)))
+    known = require_one("known-thread", matches(text(output(thread, "Text")), OPEN_THREAD + r"(?:chat[0-9]+|[+()0-9 -]+)\z"))
     valid_url = require_one("thread-url", matches(text(output(thread, "Text")), OPEN_THREAD + r"[+()0-9 -]+\z"))
     direct_url = action("text.replace", WFInput=text(output(thread, "Text")), WFReplaceTextFind=OPEN_THREAD,
                         WFReplaceTextReplace="", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
@@ -175,7 +189,11 @@ def build():
     canonical = text("sms://open?groupid=", number)
     normalized = action("gettext", WFTextActionText=canonical)
     address_ok = require_one("direct-service", matches(text(output(normalized, "Text")), DIRECT))
-    single = require_one("one-recipient", item("conversation", "recipients"))
+    recipients = action("count", Input=attachment(item("conversation", "recipients")), WFCountType="Items")
+    multiple = condition("multiple", output(recipients, "Count"), 2, WFNumberValue=1)
+    marker = action("gettext", WFTextActionText=text("1"))
+    action("appendvariable", WFVariableName="Excluded", WFInput=attachment(output(marker, "Text")))
+    action("conditional", GroupingIdentifier=multiple, WFControlFlowMode=1)
 
     # The phone can render one number twice. Only identical repetitions pass.
     # Never search Contacts or derive identity from text supplied in the body.
@@ -183,11 +201,11 @@ def build():
                     coerce("WFContactContentItem"),
                     {"Type": "WFPropertyVariableAggrandizement", "PropertyName": "Phone Numbers"}, string)
     display = normalize(text(plain("conversation", "displayName")))
-    proof = text(output(normalized, "Text"), "\n", display, "\n",
+    proof = text(output(normalized, "Text"), "\n", output(recipients, "Count"), "\n", display, "\n",
                  plain("conversation", "conversationName"), "\n", plain("conversation", "conversationGUID"),
                  "\n", plain("service"), "\n", normalize(text(phones)))
-    verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
     allowed = require_one("authorized", matches(text(output(normalized, "Text"), "\n", listed), ALLOWED))
+    verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
 
     # Only these two restricted ID projections and the validated direct thread
     # may reach the optional server metadata. Do not serialize a Message entity.
@@ -210,8 +228,13 @@ def build():
     }))
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
     action("appendvariable", WFVariableName="Selected", WFInput=attachment(output(serialized, "Text")))
-    for gate in (allowed, verified, single, address_ok, valid_url, tagged):
-        close(gate)
+    reject_else(verified, "Ambiguous")
+    reject_else(allowed, "Excluded")
+    close(multiple)
+    reject_else(address_ok, "Excluded")
+    reject_else(valid_url, "Excluded")
+    reject_else(known, "Ambiguous")
+    reject_else(tagged, "Prefix")
     action("nothing")
     action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
@@ -254,6 +277,23 @@ def build():
                "window": text(read_window("window")), "count": text("0"), "records": text(""),
            }))
     close(zero)
+
+    # Opt-in modal after the final POST. Only counts reach this display.
+    debug = require_one("diagnostics", matches(text(output(diagnostics, "Text")), r"\AON\z"))
+
+    def count_items(ref):
+        return output(action("count", Input=attachment(ref), WFCountType="Items"), "Count")
+
+    def rejected(bucket):
+        return count_items({"Type": "Variable", "VariableName": bucket})
+
+    summary = text("Retrieved: ", count_items(output(found, "Messages")),
+                   "\nPrefix rejected: ", rejected("Prefix"),
+                   "\nGroup or number rejected: ", rejected("Excluded"),
+                   "\nMissing or conflicting metadata: ", rejected("Ambiguous"),
+                   "\nAccepted: ", output(total, "Count"))
+    action("showresult", Text=summary)
+    close(debug)
     action("nothing")
     return {
         "WFWorkflowActions": actions,
@@ -268,6 +308,8 @@ def build():
              "Text": "Ingest API key only (stored as text on this device)", "DefaultValue": KEY},
             {"ActionIndex": 3, "Category": "Parameter", "ParameterKey": "WFTextActionText",
              "Text": "Optional allowlist: OFF or one exact short code or landline per line", "DefaultValue": "OFF"},
+            {"ActionIndex": 4, "Category": "Parameter", "ParameterKey": "WFTextActionText",
+             "Text": "Local counts: ON for manual checks, OFF for automation", "DefaultValue": "OFF"},
         ],
     }
 

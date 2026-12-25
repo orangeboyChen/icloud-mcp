@@ -33,7 +33,7 @@ class ShortcutTest(unittest.TestCase):
 
     def test_only_the_placeholder_destination_and_ingest_key(self):
         questions = self.template["WFWorkflowImportQuestions"]
-        self.assertEqual(len(questions), 3)
+        self.assertEqual(len(questions), 4)
         self.assertTrue(questions[0]["DefaultValue"].endswith(".invalid"))
         self.assertIn("INGEST", questions[1]["DefaultValue"])
         for q in questions:
@@ -101,10 +101,35 @@ class ShortcutTest(unittest.TestCase):
             self.assertFalse(accepted(code, listed="13100000000\n012000000001"))
         for label in ("", "【】", "【 】", "text【Fixture】", "\n【Fixture】", "[Fixture]", " 【Fixture】"):
             self.assertFalse(accepted("78901", label))
-        for extra in (dict(phone=""), dict(phone="99999"), dict(phone="78901\n12345"),
-                      dict(service="iMessage"), dict(recipients=[]), dict(recipients=[1, 2]),
-                      dict(display=""), dict(name="Group"), dict(guid="SMS;+;chat000")):
-            self.assertFalse(accepted("78901", **extra))
+        direct = "SMS;-;78901"
+        for extra in (dict(phone=""), dict(display=""), dict(phone="", display="", guid=direct),
+                      dict(phone="", recipients=[], service="SMS"),
+                      dict(phone="", recipients=[], display="", guid=direct)):
+            self.assertTrue(accepted("78901", **extra), extra)
+        for extra in (dict(phone="99999"), dict(phone="78901\n12345"), dict(phone="", display=""),
+                      dict(phone="", service="iMessage"), dict(recipients=[]), dict(recipients=[1, 2]),
+                      dict(phone="", recipients=[], service=""), dict(phone="", display="99999"),
+                      dict(phone="", name="Group"), dict(guid="SMS;+;chat000"),
+                      dict(phone="99999", guid=direct, recipients=[])):
+            self.assertFalse(accepted("78901", **extra), extra)
+
+    def test_local_counts(self):
+        tag = "【Fixture】synthetic"
+        rows = [fixture("78901", "excluded"), fixture("chat12345", tag),
+                fixture("13100000000", tag), fixture("78901", tag, recipients=[1, 2]),
+                fixture("78901", tag, phone="", display=""), fixture("78901", tag, phone="")]
+        rows[-1].pop("author")
+        rows[-1]["conversation"].pop("recipients")
+        rows[-1]["service"] = "SMS"
+        reports = []
+        posts = simulate(self.actions, rows, "OFF", reports)
+        self.assertEqual(reports, ["Retrieved: 6\nPrefix rejected: 1\nGroup or number rejected: 3\n"
+                                   "Missing or conflicting metadata: 1\nAccepted: 1"])
+        self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
+        self.assertEqual(posts[0]["total"], "1")
+        reports.clear()
+        simulate(self.actions, [], "OFF", reports)
+        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0"] * 5)
 
     def test_filtered_pages(self):
         for n in (0, 1, 3, 4, 5, 8, 9):
@@ -135,12 +160,14 @@ def fixture(handle, body, *, phone=None, display=None, recipients=None, name="",
                              "conversationName": name, "displayName": handle if display is None else display}}
 
 
-def simulate(actions, messages, listed):
+def simulate(actions, messages, listed, reports=None):
     """Exercise the emitted graph with synthetic projections and in-memory HTTP sinks."""
     outputs, variables, posts = {}, {}, []
     graph = [(a["WFWorkflowActionIdentifier"].split("actions.")[-1], a["WFWorkflowActionParameters"])
              for a in actions]
     ends = {p["GroupingIdentifier"]: i for i, (_, p) in enumerate(graph) if p.get("WFControlFlowMode") == 2}
+
+    alternatives = {p["GroupingIdentifier"]: i for i, (_, p) in enumerate(graph) if p.get("WFControlFlowMode") == 1}
 
     def resolve(ref):
         if ref["Type"] == "Variable":
@@ -152,7 +179,7 @@ def simulate(actions, messages, listed):
             value = value[1]
         for prop in ref.get("Aggrandizements", []):
             if "PropertyName" in prop:
-                value = value.get(prop["PropertyName"], "")
+                value = value.get(prop["PropertyName"], "") if value else ""
             elif prop.get("CoercionItemClass") == "WFURLContentItem":
                 value = value.get("url", "")
             elif "DictionaryKey" in prop:
@@ -193,12 +220,18 @@ def simulate(actions, messages, listed):
                     left = render(p["WFInput"]["Variable"])
                     right = p["WFNumberValue"]
                     if {4: left == right, 2: left > right}[p["WFCondition"]]:
-                        run(i + 1, end)
+                        run(i + 1, alternatives.get(p["GroupingIdentifier"], end))
+                    elif p["GroupingIdentifier"] in alternatives:
+                        run(alternatives[p["GroupingIdentifier"]] + 1, end)
                 i = end
             elif kind.endswith(".MessageEntity"):
                 value = messages
             elif kind == "gettext":
                 value = listed if i == 3 else render(p["WFTextActionText"])
+                if i == 4 and reports is not None:
+                    value = "ON"
+            elif kind == "showresult":
+                reports.append(render(p["Text"]))
             elif kind == "text.match":
                 value = re.findall(p["WFMatchTextPattern"].replace(r"\z", r"\Z"), render(p["text"]))
             elif kind == "text.replace":
