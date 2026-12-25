@@ -152,6 +152,19 @@ def build():
                          {"Type": "WFPropertyVariableAggrandizement", "PropertyName": prop}, string]
                    for key, prop in [("name", "Name"), ("extension", "File Extension"), ("size", "File Size")]}
 
+    # Cap optional excerpts before escaping them twice. A full-size text
+    # message is still exported as the primary body when it is the repeat item.
+    def excerpt(*path):
+        match = action("text.match", text=as_text(*path), WFMatchTextPattern=r"(?s)\A.{0,1024}")
+        return text(output(match, "Matches"))
+
+    reference = {k: as_text("referencedMessage", k)
+                 for k in ("GUID", "transferGUID", "messageType", "subject", "date")}
+    reference["body"] = excerpt("referencedMessage", "body")
+    conversation = {k: as_text("conversation", k) for k in (
+        "conversationGUID", "conversationName", "displayName", "dateLastActive")}
+    conversation["previewText"] = excerpt("conversation", "previewText")
+
     props = {name: as_text(name) for name in (
         "GUID", "transferGUID", "messageType", "subject", "service", "messageEffect",
         "reaction", "notificationIdentifier")}
@@ -160,8 +173,7 @@ def build():
         "isRead": as_text("isRead"),
         "attributes": project_list(("attributes",), {"value": [string]}),
         "referencedGUID": as_text("referencedMessage", "GUID"),
-        "referencedMessage": dictionary({k: as_text("referencedMessage", k)
-                                         for k in ("GUID", "transferGUID", "messageType", "subject", "date", "body")}),
+        "referencedMessage": dictionary(reference),
         "attachments": project_list(("attachments",), file_fields),
         "audioMessage": project_list(("audioMessage",), file_fields),
         "customAttachments": project_list(("customAttachments",), {
@@ -171,11 +183,12 @@ def build():
         "recipients": project_list(("conversation", "recipients"), {
             k: [field("person"), *steps] for k, steps in person_fields.items()}),
         "conversationAttributes": project_list(("conversation", "attributes"), {"value": [string]}),
+        # Project the entity itself, never the body or an embedded link.
+        "messageURL": text(output(loop, "Repeat Item", coerce("WFURLContentItem"), string)),
         # A conversation URL can carry the original groupid when the GUID is blank.
         "conversationURL": text(output(loop, "Repeat Item", field("conversation"),
                                        coerce("WFURLContentItem"), string)),
-        "conversation": dictionary({k: as_text("conversation", k) for k in (
-            "conversationGUID", "conversationName", "displayName", "previewText", "dateLastActive")}),
+        "conversation": dictionary(conversation),
         "conversationIsRead": as_text("conversation", "isRead"),
     })
     metadata = action("dictionary", WFItems=dictionary(props))
@@ -202,7 +215,7 @@ def build():
 
     # Bound the doubly escaped JSON even for large text fields. A missed page
     # causes the next cumulative position check to fail on the server.
-    full = condition("full", output(size, "Count"), 4, WFNumberValue=16)
+    full = condition("full", output(size, "Count"), 4, WFNumberValue=4)
     send_page(size, output(loop, "Repeat Index"))
     empty = action("nothing")
     action("setvariable", WFVariableName="Page", WFInput=attachment(output(empty, "Nothing")))

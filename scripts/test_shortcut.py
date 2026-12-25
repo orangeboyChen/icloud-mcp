@@ -94,12 +94,31 @@ class ShortcutTest(unittest.TestCase):
                     if a["WFWorkflowActionIdentifier"].endswith(".dictionary")
                     and "WFItems" in a["WFWorkflowActionParameters"]][-2]
         fields = metadata["Value"]["WFDictionaryFieldValueItems"]
+        message = next(f for f in fields if f["WFKey"]["Value"]["string"] == "messageURL")
+        entity, = message["WFValue"]["Value"]["attachmentsByRange"].values()
+        self.assertEqual(entity["OutputName"], "Repeat Item")
+        self.assertEqual([step["CoercionItemClass"] for step in entity["Aggrandizements"]],
+                         ["WFURLContentItem", "WFStringContentItem"])
         url = next(f for f in fields if f["WFKey"]["Value"]["string"] == "conversationURL")
         ref, = url["WFValue"]["Value"]["attachmentsByRange"].values()
         prop, url_type, text_type = ref["Aggrandizements"]
         self.assertEqual(prop["PropertyName"], "conversation")
         self.assertEqual(url_type["CoercionItemClass"], "WFURLContentItem")
         self.assertEqual(text_type["CoercionItemClass"], "WFStringContentItem")
+
+    def test_escaped_pages_and_metadata_excerpts(self):
+        matches = [a["WFWorkflowActionParameters"] for a in self.actions
+                   if a["WFWorkflowActionIdentifier"].endswith(".text.match")]
+        self.assertEqual(len(matches), 2)
+        for match in matches:
+            self.assertEqual(match["WFMatchTextPattern"], r"(?s)\A.{0,1024}")
+        limit = next(a["WFWorkflowActionParameters"]["WFNumberValue"] for a in self.actions
+                     if a["WFWorkflowActionIdentifier"].endswith(".conditional"))
+        for ch in ('\\', '"', '\n', '\x01', '🍊'):
+            body = ch * ((128 << 10) // len(ch.encode()))
+            record = json.dumps({"body": body, "properties": "x" * (64 << 10)},ensure_ascii=False)
+            envelope = json.dumps({"records": "\n".join([record]*limit)},ensure_ascii=False)
+            self.assertLess(len(envelope.encode()), 8 << 20)
 
     def test_nullable_projection_and_ordered_pages(self):
         def params(name):
@@ -119,7 +138,7 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(render["Type"], "WFDateFormatVariableAggrandizement")
         self.assertEqual(render["WFDateFormatStyle"], "ISO 8601")
         self.assertTrue(render["WFISO8601IncludeTime"])
-        self.assertEqual(params("conditional")[0][1]["WFNumberValue"], 16)
+        self.assertEqual(params("conditional")[0][1]["WFNumberValue"], 4)
         (_,total),(i,size),(j,tail) = params("count")
         (_,get),(send,full),(finish,rest),(_,zero) = params("downloadurl")
         self.assertTrue(i < send < params("setvariable")[0][0] < end < j < finish)
