@@ -192,6 +192,8 @@ def build():
             "Incomplete search. No records sent.\nStage: ", stage,
             "\nSearches: ", variable("Searches"), "\nSpan (s): ", variable("Span"),
             "\nStep limit (ms): ", variable("Step"), "\nLast result: ", variable("Found"),
+            "\nCompleted ranges: ", count_items(variable("Ranges")),
+            "\nAdvanced (ms): ", variable("Advanced"),
             "\nRetrieved: ", count_items(variable("Retrieved")),
             "\nSelected: ", count_items(variable("Selected"))))
         action("nothing")
@@ -256,13 +258,13 @@ def build():
         return output(stamp_text, "Updated Text")
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    for bucket in ("Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "NoIdentity", "Selected"):
+    for bucket in ("Ranges", "Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "NoIdentity", "Selected"):
         reset(bucket)
     selected = {"Type": "Variable", "VariableName": "Selected"}
     # The signed token stays unchanged. Limit only an empty timeline.
     one = action("gettext", WFTextActionText=text("1"))
     zero = number_value(0)
-    for name in ("Searches", "Span", "Step", "Found", "Level"):
+    for name in ("Searches", "Span", "Step", "Found", "Level", "Advanced"):
         assign(name, zero)
     source = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text("1970-01-01T00:00:00Z"))
     origin = output(source, "Date")
@@ -301,11 +303,26 @@ def build():
         action("conditional", GroupingIdentifier=present, WFControlFlowMode=1)
         fail("missing " + label + " bound")
         close(present)
+    # Use integer ticks for all cursor decisions. Get Time Between Dates
+    # in Seconds is a duration token, not a portable If comparison operand.
+    # Wide bounds cover the whole-second Find predicate. Signed bounds
+    # (FirstTick / end_ticks) still govern what is serialized.
+    stop_tick = micros(until)
+    assign("Remaining", math(stop_tick, "-", micros(lower)))
     scan = str(uuid.uuid5(NAMESPACE, "scan-ranges")).upper()
     reset("Attempts")
     action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
     action("appendvariable", WFVariableName="Attempts", WFInput=attachment(output(one, "Text")))
     assign("Searches", count_items(variable("Attempts")))
+    # A previous Set Variable may have retained the prior cursor across
+    # Repeat. Verify coverage again before another Find or a final receipt.
+    observed = math(stop_tick, "-", micros(lower))
+    drift = math(observed, "-", variable("Remaining"))
+    consistent = condition("consistent-range", output(action("number", WFNumberActionNumber=attachment(drift)), "Number"),
+                           4, WFNumberValue=0)
+    action("conditional", GroupingIdentifier=consistent, WFControlFlowMode=1)
+    fail("cursor and remaining span disagree")
+    close(consistent)
     steps = (86400, 3600, 60, 1, 0.5)
     reset("Candidate")
     for level, duration in enumerate(steps):
@@ -324,25 +341,31 @@ def build():
             assign("Candidate", adjust(lower, duration))
         close(choose)
 
-    # Clamp the last interval to the parsed native upper bound. No date
-    # is formatted or reparsed to determine progress or interval ownership.
-    candidate = require_one("native-candidate", variable("Candidate"))
-    action("conditional", GroupingIdentifier=candidate, WFControlFlowMode=1)
+    # Save the arithmetic result once, before either branch mutates the
+    # range. The same immutable token owns the edge and selects the final POST.
+    present = require_one("native-candidate", variable("Candidate"))
+    action("conditional", GroupingIdentifier=present, WFControlFlowMode=1)
     fail("missing candidate")
-    close(candidate)
-    last = condition("clamp", seconds(until, adjust(variable("Candidate"), 1)), 2, WFNumberValue=0)
-    assign("Upper", until)
-    assign("Last", number_value(1))
-    action("conditional", GroupingIdentifier=last, WFControlFlowMode=1)
+    close(present)
+    step_ticks = math(variable("Step"), "×", 1000)
+    after = math(variable("Remaining"), "-", step_ticks)
+    more = positive("more-ranges", after)
     assign("Upper", variable("Candidate"))
-    assign("Last", zero)
-    close(last)
-    # Never advance the cursor on an empty or stationary adjustment.
-    pending = condition("needs-progress", variable("Last"), 4, WFNumberValue=0)
-    stalled = condition("stalled", seconds(upper, adjust(lower, 1)), 2, WFNumberValue=0)
-    fail("date did not advance")
-    close(stalled)
-    close(pending)
+    action("conditional", GroupingIdentifier=more, WFControlFlowMode=1)
+    assign("Upper", until)
+    close(more)
+
+    # Verify the actual Date advanced by exactly the requested step before
+    # querying. A stale Date must never consume hundreds of identical searches.
+    progress_gate = positive("nonfinal-check", after)
+    actual_step = math(micros(upper), "-", micros(lower))
+    delta = math(actual_step, "-", step_ticks)
+    exact = condition("expected-step", output(action("number", WFNumberActionNumber=attachment(delta)), "Number"),
+                      4, WFNumberValue=0)
+    action("conditional", GroupingIdentifier=exact, WFControlFlowMode=1)
+    fail("date did not advance by step")
+    close(exact)
+    close(progress_gate)
     date_filter = {"Property": "date", "Operator": 1003, "Removable": True,
                    "Values": {"Date": attachment(variable("Lower")),
                               "AnotherDate": attachment(variable("Upper"))}}
@@ -369,14 +392,14 @@ def build():
         close(retry)
     action("conditional", GroupingIdentifier=saturated, WFControlFlowMode=1)
 
-    # A shared upper instant belongs only to the next interval. On the
-    # final interval even the exact query upper endpoint belongs here.
-    probe = adjust(upper, 1, "Subtract")
-    inclusive = condition("inclusive", variable("Last"), 4, WFNumberValue=1)
-    assign("Probe", upper)
-    action("conditional", GroupingIdentifier=inclusive, WFControlFlowMode=1)
-    assign("Probe", probe)
-    close(inclusive)
+    # Own [lower, upper) until the inclusive final interval. Compare typed
+    # message instants at the same precision used for signed bounds.
+    edge_tick = micros(upper)
+    next_range = positive("nonfinal-edge", after)
+    assign("Exclusive", edge_tick)
+    action("conditional", GroupingIdentifier=next_range, WFControlFlowMode=1)
+    assign("Exclusive", math(edge_tick, "+", 1))
+    close(next_range)
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
     loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
                   WFInput=attachment(output(found, "Messages")))
@@ -397,7 +420,8 @@ def build():
     action("conditional", GroupingIdentifier=dated, WFControlFlowMode=1)
     fail("missing message date")
     close(dated)
-    hits_edge = condition("right-edge", seconds(variable("Probe"), item("date")), 2, WFNumberValue=0)
+    row_tick = micros(item("date"))
+    hits_edge = positive("right-edge", math(math(row_tick, "-", variable("Exclusive")), "+", 1))
     action("nothing")
     action("conditional", GroupingIdentifier=hits_edge, WFControlFlowMode=1)
     action("appendvariable", WFVariableName="Retrieved", WFInput=attachment(output(one, "Text")))
@@ -438,7 +462,7 @@ def build():
 
     # The search predicate covers whole seconds. Before reading Body,
     # enforce both signed edges on the original typed message timestamp.
-    tick = micros(item("date"))
+    tick = row_tick
     before_start = positive("before-start", math(variable("FirstTick"), "-", tick))
     action("nothing")
     action("conditional", GroupingIdentifier=before_start, WFControlFlowMode=1)
@@ -509,9 +533,15 @@ def build():
     action("nothing")
     action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
-    # Only the successful inclusive final range can reach any POST.
-    # Exit inside Repeat to avoid hundreds of idle passes on the phone.
-    final = condition("final-range", variable("Last"), 4, WFNumberValue=1)
+    action("appendvariable", WFVariableName="Ranges", WFInput=attachment(output(one, "Text")))
+    # An empty successful range advances exactly like any other. A capped
+    # attempt never changes the remaining duration or stages any result.
+    advance = positive("continue-range", after)
+    assign("Lower", upper)
+    assign("Remaining", after)
+    assign("Advanced", math(variable("Advanced"), "+", variable("Step")))
+    assign("Level", zero)
+    action("conditional", GroupingIdentifier=advance, WFControlFlowMode=1)
     total = action("count", Input=attachment(selected), WFCountType="Items")
     wire_total = decimal(output(total, "Count"))
     zero_text = output(action("gettext", WFTextActionText=text("0")), "Text")
@@ -617,10 +647,7 @@ def build():
     close(debug)
     action("nothing")
     action("exit")
-    action("conditional", GroupingIdentifier=final, WFControlFlowMode=1)
-    assign("Lower", upper)
-    assign("Level", zero)
-    close(final)
+    close(advance)
     close(saturated)
     action("nothing")
     action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=2)

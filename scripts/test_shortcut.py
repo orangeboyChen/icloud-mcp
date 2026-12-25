@@ -175,6 +175,61 @@ class ShortcutTest(unittest.TestCase):
         self.assertIn("Last result: 500", reports[0])
         self.assertNotIn("fixture", reports[0])
 
+    def test_elapsed_seconds_cannot_clamp_or_stall_the_scan(self):
+        from copy import deepcopy
+
+        graph = deepcopy(self.actions)
+        for node in graph:
+            p = node["WFWorkflowActionParameters"]
+            if p.get("WFTimeUntilUnit") == "Seconds":
+                node["WFWorkflowActionIdentifier"] = "is.workflow.actions.number"
+                node["WFWorkflowActionParameters"] = {"UUID": p["UUID"], "WFNumberActionNumber": 0}
+        reports, queries = [], []
+        posts = simulate(graph, [], "OFF", reports, start="1970-01-01T00:00:00Z", searches=queries)
+        self.assertEqual(len(queries), 7)
+        self.assertEqual(len(set(queries)), 7)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["count"], "0")
+        self.assertIn("Searches: 7", reports[0])
+
+    def test_empty_first_sync_has_a_finite_cursor(self):
+        for suffix, expected in (("Z", 7), (".000001Z", 8), (".999999Z", 8)):
+            reports, queries = [], []
+            posts = simulate(self.actions, [], "OFF", reports, start="1970-01-01T00:00:00Z",
+                             until="2026-01-02T00:00:00" + suffix, searches=queries)
+            self.assertEqual(len(queries), expected)
+            self.assertEqual(len(set(queries)), expected)
+            self.assertEqual(posts, [{"count": "0", "records": "", "window": "fixture"}])
+            self.assertIn(f"Searches: {expected}\nSpan (s): 604800", reports[0])
+            self.assertNotIn("Incomplete", reports[0])
+
+    def test_lost_cursor_stops_before_another_query(self):
+        from copy import deepcopy
+        graph = deepcopy(self.actions)
+        for node in graph:
+            args = node["WFWorkflowActionParameters"]
+            if args.get("WFVariableName") == "Lower" and "Upper" in str(args.get("WFInput", {})):
+                args["WFVariableName"] = "Unused"
+        reports, queries = [], []
+        posts = simulate(graph, [], "OFF", reports, start="1970-01-01T00:00:00Z", searches=queries)
+        self.assertEqual(posts, [])
+        self.assertEqual(len(queries), 1)
+        self.assertIn("cursor and remaining span disagree", reports[0])
+
+    def test_no_repeated_search_for_stationary_day(self):
+        from copy import deepcopy
+        graph = deepcopy(self.actions)
+        for node in graph:
+            p = node["WFWorkflowActionParameters"]
+            duration = p.get("WFDuration", {}).get("Value", {})
+            if duration.get("Magnitude") == 86400:
+                duration["Magnitude"] = 0
+        reports, queries = [], []
+        self.assertEqual(simulate(graph, [], "OFF", reports, start="1970-01-01T00:00:00Z", searches=queries), [])
+        self.assertEqual(queries, [])
+        self.assertIn("Stage: date did not advance by step", reports[0])
+        self.assertIn("Completed ranges: 0", reports[0])
+
     def test_seven_day_bootstrap_and_incremental_windows(self):
         rows = [dict(fixture("78901", str(i)), date=date) for i, date in enumerate((
             "2025-10-01T00:00:00Z", "2025-12-25T12:29:59Z", "2025-12-25T12:30:00Z",
