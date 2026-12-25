@@ -7,6 +7,11 @@ import (
 	"strings"
 )
 
+// Only the fixed projection keys below may be named in a rejection.
+type invalidFlag string
+
+func (key invalidFlag) Error() string { return "properties." + string(key) }
+
 // Shortcuts projects dictionaries through Text. Keep nested values as JSON,
 // including future keys, without accepting arbitrary objects as core fields.
 func metadata(raw []byte) (map[string]any, error) {
@@ -55,15 +60,15 @@ func metadata(raw []byte) (map[string]any, error) {
 	}
 	for _, key := range []string{"isRead", "conversationIsRead", "hasAudio"} {
 		switch props[key] {
-		case "true", "1", "Yes":
+		case "true", "1", "Yes", "是":
 			props[key] = true
-		case "false", "0", "No":
+		case "false", "0", "No", "否":
 			props[key] = false
 		case "", nil:
 			props[key] = nil
 		default:
 			if _, ok := props[key].(bool); !ok {
-				return nil, errInvalid
+				return nil, invalidFlag(key)
 			}
 		}
 	}

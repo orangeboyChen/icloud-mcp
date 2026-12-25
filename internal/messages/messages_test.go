@@ -330,6 +330,50 @@ var _ = Describe("PostgreSQL import", func() {
 		_, err = s.window(canceled, now)
 		Expect(err).To(HaveOccurred())
 	})
+	It("imports localized Shortcut flags alongside an empty date and JSON-line recipients", func(ctx SpecContext) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		w, err := s.window(ctx, now)
+		Expect(err).NotTo(HaveOccurred())
+		recipients := []string{}
+		for i := 1; i <= 4; i++ {
+			recipients = append(recipients, encode(map[string]string{"display": fmt.Sprintf("fixture-%d", i), "phones": "", "emails": ""}))
+		}
+		props := map[string]any{
+			"isRead": "是", "conversationIsRead": "是", "GUID": "",
+			"attachments": "", "customAttachments": "", "audioMessage": "",
+			"author":            map[string]any{"display": "fixture", "phones": "", "emails": ""},
+			"conversation":      map[string]any{"conversationGUID": "", "displayName": "synthetic"},
+			"referencedMessage": map[string]any{"date": "", "body": ""},
+			"recipients":        strings.Join(recipients, "\n"),
+		}
+		first := encode(map[string]any{"body": "synthetic undated", "date": "", "sender": "fixture", "conversation_id": "", "properties": encode(props)})
+		props["isRead"] = "否"
+		props["conversationIsRead"] = "否"
+		second := encode(map[string]any{"body": "synthetic dated", "date": now, "properties": encode(props)})
+		records := first + "\n" + second
+		response := send(h, "POST", ingestPath, ingestKey, encode(batch{Window: w.Token, Count: "2", End: "2", Total: "2", Records: &records}))
+		Expect(response.Code).To(Equal(200), response.Body.String())
+		var ack receipt
+		Expect(json.Unmarshal(response.Body.Bytes(), &ack)).To(Succeed())
+		Expect(ack.Inserted).To(Equal(2))
+		Expect(ack.MissingDate).To(Equal(1))
+		var rows []Message
+		Expect(s.db.Find(&rows).Error).To(Succeed())
+		Expect(rows).To(HaveLen(2))
+		for _, row := range rows {
+			Expect(row.Properties["isRead"]).To(Equal(row.Date == nil))
+			Expect(row.Properties["conversationIsRead"]).To(Equal(row.Date == nil))
+			Expect(row.Properties["recipients"]).To(HaveLen(4))
+		}
+		props["conversationIsRead"] = "unrecognized-private-value"
+		bad := encode(map[string]any{"source_id": "fixture", "properties": encode(props)})
+		lines := first + "\n" + bad
+		rejected := send(h, "POST", ingestPath, ingestKey, encode(batch{Window: w.Token, Count: "2", Records: &lines}))
+		Expect(rejected.Code).To(Equal(400))
+		Expect(rejected.Body.String()).To(ContainSubstring("properties.conversationIsRead item=2"))
+		Expect(rejected.Body.String()).NotTo(ContainSubstring("unrecognized-private-value"))
+
+	})
 	It("accepts absent, null and empty Shortcut properties", func(ctx SpecContext) {
 		w, err := s.window(ctx, time.Now())
 		Expect(err).NotTo(HaveOccurred())

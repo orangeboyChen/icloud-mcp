@@ -298,6 +298,10 @@ func (b *wireBatch) rows(w window) ([]Message, error) {
 		if len(item.Properties) > 0 {
 			props, err := metadata(item.Properties)
 			if err != nil {
+				var flag invalidFlag
+				if errors.As(err, &flag) {
+					return nil, invalid(flag.Error(), i+1)
+				}
 				return nil, invalid("properties", i+1)
 			}
 			f.Properties = props

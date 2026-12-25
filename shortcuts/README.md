@@ -70,6 +70,8 @@ Each page declares its item count, cumulative one-based `end` and overall `total
 
 A pending receipt means the server staged the page in PostgreSQL. Only an ordered final page with `end == total` commits the scan and any event jobs. Retry identical bytes or restart with a fresh window after an interruption. Staged content is private and eligible for cleanup on subsequent paged imports after 24 hours. Keep the search unlimited. Paging bounds HTTP payloads, but iOS still has to find and iterate the full range. If the phone silently excludes results before Count, the server cannot detect them.
 
+Shortcuts can render a Boolean as localized Text. For read and audio flags, the server accepts JSON booleans and the text pairs `是` / `否`, `Yes` / `No`, `true` / `false` and `1` / `0`. Blank or null means unknown. An unsupported value returns the fixed property name and one-based record position without echoing the value.
+
 A missing, null or empty date stays unknown. Nonempty invalid dates, malformed JSON, unsupported fields, out-of-range dates and count mismatches reject the request. Check `parsed`, `ignored`, `missing_date`, `missing_body`, `received` and `inserted`. Missing-field counts describe retained observations before deduplication. A blank Author can occur with an unsaved number. Apple's release notes provide no verified alternate sender-number property. Conversation members can include multiple people and contact conversion cannot establish authorship. The exporter leaves absent authors blank and direction unknown. A blank Body alone cannot identify the media type or prove a projection failure.
 
 ## Device checklist
