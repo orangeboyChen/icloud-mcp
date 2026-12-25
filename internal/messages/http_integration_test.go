@@ -6,9 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 	"io"
 	"net"
 	"net/http"
@@ -22,9 +19,9 @@ import (
 
 var _ = Describe("message import through HTTP", func() {
 	It("verifies a TLS endpoint, then lets a second server deliver exactly one new unknown-direction record", func(ctx SpecContext) {
-		db, dsn := database(ctx)
+		db, dsn, prefix := database(ctx)
 		clock := time.Now().UTC().Truncate(time.Second)
-		write := &store{db: db, key: ingestKey, events: &events{db: db, binding: digest([]byte(readKey)), host: "example.com"}}
+		write := &store{db: db, key: ingestKey, events: &events{db: db, binding: digest([]byte(readKey))}}
 		key := []byte(strings.Repeat("s", 32))
 		observed := make(chan string, 2)
 		callback := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,8 +75,7 @@ var _ = Describe("message import through HTTP", func() {
 			Expect(w.Code).To(Equal(200))
 			Expect(w.Body.String()).To(ContainSubstring(`"inserted":1`))
 		}
-		peer, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Discard})
-		Expect(err).NotTo(HaveOccurred())
+		peer := openSyntheticDB(dsn, prefix)
 		sqlDB, err := peer.DB()
 		Expect(err).NotTo(HaveOccurred())
 		defer sqlDB.Close()

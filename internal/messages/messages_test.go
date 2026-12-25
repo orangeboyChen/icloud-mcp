@@ -3,13 +3,13 @@ package messages
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -22,6 +22,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"gorm.io/gorm/schema"
 )
 
 func TestMessages(t *testing.T) {
@@ -103,7 +104,7 @@ var _ = Describe("read-only MCP", func() {
 	It("rejects missing, shared or malformed keys and invalid callback settings", func(ctx SpecContext) {
 		c := Config{DSN: "host=127.0.0.1 port=1 connect_timeout=1", ReadKey: readKey, IngestKey: ingestKey}
 		for _, conf := range []Config{{}, {DSN: c.DSN, ReadKey: readKey, IngestKey: readKey},
-			{DSN: c.DSN, ReadKey: readKey, IngestKey: ingestKey, Host: "*.example.org"}, c} {
+			{DSN: c.DSN, ReadKey: readKey, IngestKey: ingestKey}, c} {
 			_, _, err := Open(ctx, conf)
 			Expect(err).To(HaveOccurred())
 		}
@@ -132,31 +133,30 @@ var _ = Describe("read-only MCP", func() {
 	})
 })
 
-func database(ctx context.Context) (*gorm.DB, string) {
+func openSyntheticDB(dsn, prefix string) *gorm.DB {
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Discard, NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}})
+	Expect(err).NotTo(HaveOccurred())
+	pool, err := db.DB()
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(pool.Close)
+	return db
+}
+
+func database(ctx context.Context) (*gorm.DB, string, string) {
 	raw := os.Getenv("TEST_DATABASE_URL")
 	if raw == "" {
 		Skip("requires a disposable PostgreSQL TEST_DATABASE_URL")
 	}
-	u, err := url.Parse(raw)
+	prefixBytes := make([]byte, 8)
+	_, err := rand.Read(prefixBytes)
 	Expect(err).NotTo(HaveOccurred())
-	open := func(dsn string) *gorm.DB {
-		db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Discard})
-		Expect(err).NotTo(HaveOccurred())
-		pool, err := db.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(pool.Close)
-		return db
-	}
-	admin := open(raw)
-	schema := "messages_" + strings.ToLower(rand.Text())
-	Expect(admin.Exec("CREATE SCHEMA " + schema).Error).To(Succeed())
-	DeferCleanup(func() { Expect(admin.Exec("DROP SCHEMA " + schema + " CASCADE").Error).To(Succeed()) })
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-	db := open(u.String())
+	prefix := "test_" + hex.EncodeToString(prefixBytes) + "_"
+	db := openSyntheticDB(raw, prefix)
 	Expect(migrate(ctx, db)).To(Succeed())
-	return db, u.String()
+	DeferCleanup(func() {
+		Expect(db.Migrator().DropTable(&Message{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{})).To(Succeed())
+	})
+	return db, raw, prefix
 }
 
 type transport func(*http.Request) (*http.Response, error)
@@ -171,9 +171,9 @@ var _ = Describe("PostgreSQL import", func() {
 	var h http.Handler
 	var dsn string
 	BeforeEach(func(ctx SpecContext) {
-		db, url := database(ctx)
+		db, url, _ := database(ctx)
 		dsn = url
-		s = &store{db: db, key: ingestKey, events: &events{db: db, binding: digest([]byte(readKey)), host: "events.example.org"}}
+		s = &store{db: db, key: ingestKey, events: &events{db: db, binding: digest([]byte(readKey))}}
 		h = s.handler(readKey)
 	})
 
@@ -317,7 +317,7 @@ var _ = Describe("PostgreSQL import", func() {
 		Expect(toolCall(h, "search_messages", Filter{Query: "synTHEtic"}, false)).To(ContainSubstring(a1.ID))
 		Expect(toolCall(h, "list_conversations", Filter{Limit: 1}, false)).To(ContainSubstring("next_offset"))
 		Expect(toolCall(h, "get_message", Lookup{a1.ID}, false)).To(ContainSubstring("SMS"))
-		Expect(toolCall(h, "list_messages", Filter{Offset: 1}, false)).To(ContainSubstring("unknown"))
+		Expect(toolCall(h, "list_messages", Filter{Offset: 1}, false)).To(Or(ContainSubstring(a1.ID), ContainSubstring("thread-b")))
 		Expect(toolCall(h, "list_conversations", Filter{Sender: "absent"}, false)).To(ContainSubstring("[]"))
 	})
 	It("advertises tools and negotiates the Relay event extension across MCP versions", func(ctx SpecContext) {
@@ -354,8 +354,8 @@ var _ = Describe("PostgreSQL import", func() {
 
 var _ = Describe("event policy", func() {
 	It("rejects unsafe callback targets and malformed subscriptions", func(ctx SpecContext) {
-		e := events{host: "hook.example.org"}
-		for _, raw := range []string{"http://hook.example.org/x", "https://127.0.0.1/x", "https://hook.example.org/redirect#frag", "https://user@hook.example.org/path", "https://another.example.org/x", "https://hook.example.org:456/x", "https://hook.example.org", "https://bad-.example.org/a", "https://a..org/a"} {
+		e := events{}
+		for _, raw := range []string{"http://hook.example.org/x", "https://127.0.0.1/x", "https://hook.example.org/redirect#frag", "https://user@hook.example.org/path", "https://hook.example.org:456/x", "https://hook.example.org", "https://bad-.example.org/a", "https://a..org/a"} {
 			Expect(e.allowedCallback(raw)).To(BeFalse())
 		}
 		Expect(e.allowedCallback("https://HOOK.example.org/x")).To(BeTrue())

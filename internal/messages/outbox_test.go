@@ -14,24 +14,22 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 var _ = Describe("durable message callbacks", func() {
 	var s *store
 	var h http.Handler
 	var db *gorm.DB
-	var dsn, params, unsubscribe string
+	var dsn, prefix, params, unsubscribe string
 	var calls, checks int
 	var status int
 	var ids []string
 	var reject bool
 	var secret []byte
 	BeforeEach(func(ctx SpecContext) {
-		db, dsn = database(ctx)
-		s = &store{db: db, key: ingestKey, events: &events{db: db, binding: digest([]byte(readKey)), host: "events.example.org"}}
+		db, dsn, prefix = database(ctx)
+		s = &store{db: db, key: ingestKey, events: &events{db: db, binding: digest([]byte(readKey))}}
 		calls, checks, status = 0, 0, 204
 		ids = nil
 		reject = false
@@ -125,10 +123,18 @@ var _ = Describe("durable message callbacks", func() {
 	It("rolls back a failed outbox write and recovers with the same window", func(ctx SpecContext) {
 		seed(ctx)
 		data := upload(ctx, "rollback")
-		Expect(db.Exec("ALTER TABLE deliveries ADD CONSTRAINT reject_test CHECK (attempts < 0)").Error).To(Succeed())
+		creates := 0
+		Expect(db.Callback().Create().Before("gorm:create").Register("synthetic:reject-outbox", func(tx *gorm.DB) {
+			creates++
+			if creates == 3 { // Two messages are inserted before the outbox job.
+				tx.AddError(errors.New("synthetic outbox insertion failure"))
+			}
+		})).To(Succeed())
 		Expect(send(h, "POST", ingestPath, ingestKey, data).Code).To(Equal(503))
+		Expect(creates).To(Equal(3))
 		Expect(count(&Message{})).To(Equal(int64(2)))
-		Expect(db.Exec("ALTER TABLE deliveries DROP CONSTRAINT reject_test").Error).To(Succeed())
+		Expect(count(&delivery{})).To(BeZero())
+		Expect(db.Callback().Create().Remove("synthetic:reject-outbox")).To(Succeed())
 		for _, body := range []string{data, data, data + " "} {
 			Expect(send(h, "POST", ingestPath, ingestKey, body).Code).To(Equal(200))
 		}
@@ -142,8 +148,7 @@ var _ = Describe("durable message callbacks", func() {
 		Expect(job.NextAttempt).To(BeTemporally(">", time.Now()))
 		Expect(s.events.deliver(ctx)).To(BeFalse())
 		Expect(db.Model(&job).Update("next_attempt", time.Now().Add(-time.Minute)).Error).To(Succeed())
-		db2, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Discard})
-		Expect(err).NotTo(HaveOccurred())
+		db2 := openSyntheticDB(dsn, prefix)
 		pool, err := db2.DB()
 		Expect(err).NotTo(HaveOccurred())
 		defer pool.Close()
@@ -158,20 +163,52 @@ var _ = Describe("durable message callbacks", func() {
 		Expect(count(&delivery{})).To(BeZero())
 		Expect(toolCall(h, "get_message", Lookup{job.MessageID}, false)).To(ContainSubstring("private fixture"))
 	})
-	It("allows one worker to claim a delivery and drops revoked work", func(ctx SpecContext) {
+	It("allows one of two independent workers to deliver a locked job", func(ctx SpecContext) {
 		seed(ctx)
-		_, err := s.save(ctx, []byte(upload(ctx, "revoke")), "")
+		_, err := s.save(ctx, []byte(upload(ctx, "worker")), "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(count(&delivery{})).To(Equal(int64(1)))
-		Expect(db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Exec("SELECT * FROM deliveries FOR UPDATE").Error; err != nil {
-				return err
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		original := s.events.client
+		s.events.client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			select {
+			case entered <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			Expect(s.events.deliver(ctx)).To(BeFalse())
-			return nil
-		})).To(Succeed())
-		Expect(rpc(h, "events/unsubscribe", unsubscribe).Error).To(BeNil())
-		Expect(s.events.deliver(ctx)).To(BeTrue())
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return response(204, ""), nil
+		})}
+		worker := make(chan error, 1)
+		go func() {
+			_, err := s.events.deliver(ctx)
+			worker <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			Expect(<-worker).NotTo(HaveOccurred())
+			Fail("delivery worker did not reach the callback")
+		}
+
+		peer := openSyntheticDB(dsn, prefix)
+		pool, err := peer.DB()
+		Expect(err).NotTo(HaveOccurred())
+		defer pool.Close()
+		other := *s.events
+		other.db = peer
+		other.client = original
+		Expect(other.deliver(ctx)).To(BeFalse())
+
+		close(release)
+		Expect(<-worker).To(Succeed())
 		Expect(calls).To(BeZero())
 		Expect(count(&delivery{})).To(BeZero())
 	})

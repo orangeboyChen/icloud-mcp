@@ -18,17 +18,14 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	address := os.Getenv("LISTEN_ADDR")
-	if address == "" {
-		address = ":8080"
-	}
-	if err := serve(ctx, address); err != nil {
+	if err := serve(ctx); err != nil {
 		slog.Error(err.Error())
 		os.Exit(1)
 	}
 }
 
-func serve(ctx context.Context, address string) error {
+func serve(ctx context.Context) error {
+	const address = ":8080"
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	handler, closeDB, err := messages.Open(ctx, messages.Environment())

@@ -21,23 +21,23 @@ import (
 type Config struct {
 	DSN, IngestKey, ReadKey string
 	Events                  bool
-	Host, CIDRs             string
+	CIDRs                   string
 }
 
 // Environment reads the deployment settings used by Open.
 func Environment() Config {
 	return Config{DSN: os.Getenv("DATABASE_URL"), IngestKey: os.Getenv("INGEST_API_KEY"), ReadKey: os.Getenv("MCP_API_KEY"),
-		Events: os.Getenv("MCP_EVENTS_ENABLED") == "true", Host: os.Getenv("MCP_EVENTS_CALLBACK_HOST"), CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS")}
+		Events: os.Getenv("MCP_EVENTS_ENABLED") == "true", CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS")}
 }
 
-// Open validates configuration, performs serialized schema migration and builds the authenticated HTTP handler.
+// Open validates configuration, performs transactional schema migration and builds the authenticated HTTP handler.
 // The returned close function releases the PostgreSQL pool. Cancel ctx to stop callback workers.
 func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	if c.DSN == "" || len(c.ReadKey) < 24 || len(c.IngestKey) < 24 || c.ReadKey == c.IngestKey || strings.ContainsAny(c.ReadKey+c.IngestKey, " \t\r\n") {
 		return nil, nil, errors.New("set DATABASE_URL and distinct INGEST_API_KEY and MCP_API_KEY (at least 24 characters each)")
 	}
 	allowed, err := parseCallbackCIDRs(c.CIDRs)
-	if err != nil || c.Host != "" && !validCallbackHost(c.Host) {
+	if err != nil {
 		return nil, nil, errors.New("invalid callback configuration")
 	}
 	db, err := gorm.Open(postgres.Open(c.DSN), &gorm.Config{Logger: logger.Discard, DisableAutomaticPing: true})
@@ -53,19 +53,15 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &store{db: db, key: c.IngestKey}
 	if c.Events {
-		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey)), host: c.Host}
+		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey))}
 		go s.events.run(ctx)
 	}
 	return s.handler(c.ReadKey), func() { pool.Close() }, nil
 }
 
-// migrate takes a transaction-scoped advisory lock so concurrently starting replicas agree on schema setup.
+// migrate creates the shared schema inside one transaction.
 func migrate(ctx context.Context, db *gorm.DB) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Serialize startup migrations across concurrent pods.
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(472380121)").Error; err != nil {
-			return err
-		}
 		if err := tx.AutoMigrate(&Message{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}); err != nil {
 			return err
 		}

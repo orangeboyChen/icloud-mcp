@@ -53,7 +53,6 @@ type delivery struct {
 type events struct {
 	db      *gorm.DB
 	binding string
-	host    string
 	client  *http.Client
 }
 
@@ -175,7 +174,6 @@ func validCallbackHost(host string) bool {
 func (e events) allowedCallback(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && validCallbackHost(u.Hostname()) && u.Port() == "" && u.Host == u.Hostname() &&
-		(e.host == "" || strings.EqualFold(u.Hostname(), e.host)) &&
 		u.User == nil && u.Fragment == "" && u.Path != "" && !strings.Contains(raw, "#")
 }
 
@@ -374,7 +372,7 @@ func (e events) active(db *gorm.DB, now time.Time) *gorm.DB {
 // enqueue runs in the import transaction and receives only rows inserted by that transaction.
 func (e events) enqueue(tx *gorm.DB, rows []Message, now time.Time) error {
 	var subs []subscription
-	if err := e.active(tx, now).Select("id", "started").Find(&subs).Error; err != nil {
+	if err := e.active(tx, now).Find(&subs).Error; err != nil {
 		return err
 	}
 	var jobs []delivery
@@ -433,18 +431,21 @@ func (e events) deliver(ctx context.Context) (bool, error) {
 		var row delivery
 		now := time.Now().UTC()
 		err := tx.Where("next_attempt <= ?", now).
-			Where("NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.id = deliveries.subscription_id AND s.binding <> ?)", e.binding).
-			Order("next_attempt").Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
+			Clauses(clause.OrderBy{Columns: []clause.OrderByColumn{{Column: clause.Column{Name: "next_attempt"}}}}).
+			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		worked = true
 		var sub subscription
 		err = e.active(tx, now).Take(&sub, "id = ?", row.SubscriptionID).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) || now.Sub(row.Occurred) > 24*time.Hour {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		worked = true
+		if now.Sub(row.Occurred) > 24*time.Hour {
 			return tx.Delete(&row).Error
 		}
 		if err != nil {

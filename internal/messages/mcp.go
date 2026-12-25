@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -80,10 +81,40 @@ func (s *store) filtered(ctx context.Context, f Filter) *gorm.DB {
 	if f.Until != nil {
 		db = db.Where("date < ?", *f.Until)
 	}
-	return db.Limit(f.Limit + 1).Offset(f.Offset)
+	return db
+}
+
+func compareMessageDate(a, b *time.Time) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return 1
+	case b == nil:
+		return -1
+	case a.After(*b):
+		return -1
+	case a.Before(*b):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func orderedMessages(rows []Message) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		if date := compareMessageDate(rows[i].Date, rows[j].Date); date != 0 {
+			return date < 0
+		}
+		return rows[i].ID > rows[j].ID
+	})
 }
 
 func trimPage[T any](items []T, f Filter) ([]T, *int) {
+	if f.Offset >= len(items) {
+		return []T{}, nil
+	}
+	items = items[f.Offset:]
 	if len(items) <= f.Limit {
 		return items, nil
 	}
@@ -92,10 +123,14 @@ func trimPage[T any](items []T, f Filter) ([]T, *int) {
 }
 
 func (s *store) List(ctx context.Context, f Filter) (Page, error) {
-	var page Page
-	err := s.filtered(ctx, f).Order("date DESC NULLS LAST, id DESC").Find(&page.Messages).Error
+	var rows []Message
+	if err := s.filtered(ctx, f).Find(&rows).Error; err != nil {
+		return Page{}, err
+	}
+	orderedMessages(rows)
+	page := Page{Messages: rows}
 	page.Messages, page.Next = trimPage(page.Messages, f)
-	return page, err
+	return page, nil
 }
 func (s *store) Get(ctx context.Context, id string) (Message, error) {
 	var row Message
@@ -103,10 +138,32 @@ func (s *store) Get(ctx context.Context, id string) (Message, error) {
 	return row, err
 }
 func (s *store) Conversations(ctx context.Context, f Filter) (Chats, error) {
-	page := Chats{Conversations: []Chat{}}
-	err := s.filtered(ctx, f).Where("conversation_id <> ''").Select("conversation_id, MAX(date) AS latest, COUNT(*) AS count").Group("conversation_id").Order("latest DESC NULLS LAST, conversation_id").Scan(&page.Conversations).Error
+	var rows []Message
+	if err := s.filtered(ctx, f).Where("conversation_id <> ''").Find(&rows).Error; err != nil {
+		return Chats{}, err
+	}
+	byID := make(map[string]Chat)
+	for _, row := range rows {
+		chat := byID[row.ConversationID]
+		chat.ConversationID = row.ConversationID
+		chat.Count++
+		if compareMessageDate(row.Date, chat.Latest) < 0 {
+			chat.Latest = row.Date
+		}
+		byID[row.ConversationID] = chat
+	}
+	page := Chats{Conversations: make([]Chat, 0, len(byID))}
+	for _, chat := range byID {
+		page.Conversations = append(page.Conversations, chat)
+	}
+	sort.SliceStable(page.Conversations, func(i, j int) bool {
+		if date := compareMessageDate(page.Conversations[i].Latest, page.Conversations[j].Latest); date != 0 {
+			return date < 0
+		}
+		return page.Conversations[i].ConversationID < page.Conversations[j].ConversationID
+	})
 	page.Conversations, page.Next = trimPage(page.Conversations, f)
-	return page, err
+	return page, nil
 }
 
 var messageID = regexp.MustCompile("^msg_[0-9a-f]{64}$")
