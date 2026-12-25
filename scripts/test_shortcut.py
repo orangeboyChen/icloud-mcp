@@ -95,12 +95,19 @@ class ShortcutTest(unittest.TestCase):
                     if a["WFWorkflowActionIdentifier"].endswith("."+name)]
 
         (start,loop),*_,(end,_) = params("repeat.each")
-        (guard,check),(_,otherwise),(close,done) = params("conditional")[:3]
-        self.assertEqual(check["WFInput"]["Variable"]["Value"]["Aggrandizements"][0]["PropertyName"],"date")
-        self.assertTrue(start < guard < params("format.date")[0][0] < close < params("dictionary")[-1][0])
-        self.assertEqual(check["GroupingIdentifier"],done["GroupingIdentifier"])
-        self.assertEqual(otherwise["WFControlFlowMode"],1)
-        self.assertEqual(params("conditional")[3][1]["WFNumberValue"],16)
+        self.assertFalse(params("format.date"))
+        _, record = params("dictionary")[-1]
+        fields = record["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
+        date = next(f for f in fields if f["WFKey"]["Value"]["string"] == "date")
+        ref, = date["WFValue"]["Value"]["attachmentsByRange"].values()
+        self.assertEqual(ref["OutputUUID"], loop["UUID"])
+        self.assertEqual(ref["OutputName"], "Repeat Item")
+        prop, render = ref["Aggrandizements"]
+        self.assertEqual(prop["PropertyName"], "date")
+        self.assertEqual(render["Type"], "WFDateFormatVariableAggrandizement")
+        self.assertEqual(render["WFDateFormatStyle"], "ISO 8601")
+        self.assertTrue(render["WFISO8601IncludeTime"])
+        self.assertEqual(params("conditional")[0][1]["WFNumberValue"], 16)
         (_,total),(i,size),(j,tail) = params("count")
         (_,get),(send,full),(finish,rest),(_,zero) = params("downloadurl")
         self.assertTrue(i < send < params("setvariable")[0][0] < end < j < finish)

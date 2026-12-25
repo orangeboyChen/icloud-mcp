@@ -330,6 +330,44 @@ var _ = Describe("PostgreSQL import", func() {
 		_, err = s.window(canceled, now)
 		Expect(err).To(HaveOccurred())
 	})
+	It("groups synthetic direct and group chats with empty GUIDs using the original message time", func(ctx SpecContext) {
+		w, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		stamp := "2023-03-04T08:11:12+08:00"
+		row := func(name, display, people, body string) string {
+			props := map[string]any{
+				"conversation": map[string]string{"conversationGUID": "", "conversationName": name, "displayName": display, "dateLastActive": "2024-04-01T00:00:00Z"},
+				"recipients":   people,
+			}
+			return encode(map[string]any{"date": stamp, "conversation_id": "", "properties": encode(props), "body": body})
+		}
+		single := `{"display":"Fixture","phones":"000-00","emails":""}`
+		other := `{"display":"Other"}`
+		lines := strings.Join([]string{
+			row("", "Fixture", single, "one"),
+			row("Team", "Team", single+"\n"+other, "two"),
+			row("Team", "Team", other+"\n"+single, "three"),
+			row("Team", "Team", other, "four"),
+		}, "\n")
+		result, err := s.save(ctx, []byte(encode(batch{Window: w.Token, Records: &lines, Count: "4"})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.Inserted).To(Equal(4))
+		Expect(result.MissingDate).To(BeZero())
+		chats, err := s.Conversations(ctx, Filter{Limit: 10})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(chats.Conversations).To(HaveLen(3))
+		var counts []int64
+		for _, chat := range chats.Conversations {
+			Expect(chat.ConversationID).To(HavePrefix("local_"))
+			counts = append(counts, chat.Count)
+		}
+		Expect(counts).To(ConsistOf(int64(1), int64(2), int64(1)))
+		next, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.From).To(Equal(time.Date(2023, 3, 4, 0, 11, 12, 0, time.UTC)))
+		Expect(conversationKey(nil)).To(BeEmpty())
+		Expect(conversationKey(map[string]any{"conversation": map[string]any{"conversationGUID": "native", "displayName": "fixture"}})).To(Equal("native"))
+	})
 	It("imports localized Shortcut flags alongside an empty date and JSON-line recipients", func(ctx SpecContext) {
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		w, err := s.window(ctx, now)

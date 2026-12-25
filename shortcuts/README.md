@@ -31,12 +31,18 @@ Apple [introduced Find Message and Find Conversation](https://support.apple.com/
 
 | Shortcut property | JSON | Interpretation |
 | --- | --- | --- |
-| Message → Date | `date` | Original message date formatted using `yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX`. Never substitute the scan time. |
+| Message → Date | `date` | Format Repeat Item → Date inline as ISO 8601 with time. A missing date stays null. |
 | Message → Body | `body` | Optional. Images and stickers can have no text. The workflow sends no attachment bytes. |
 | Message → Author as text | `sender` | The visible representation may be a contact label or empty. No guaranteed raw number. |
-| Conversation → Conversation GUID | `conversation_id` | Optional, can be empty. Unknown conversations are omitted from grouped results. |
+| Conversation → Conversation GUID | `conversation_id` | The importer prefers the native ID and derives a local grouping key if missing. |
 | Message → GUID | `source_id` via `properties.GUID` | Optional. Prefer this stable identity over fallback matching. |
 | Message → Service | `properties.service` | Keep the device representation. Recognized values also populate service. Direction remains unknown. |
+
+### Dates and conversations on the phone
+
+The exporter renders the current Repeat Item's date directly in the record using the inline ISO 8601 projection with time, as in [Pebble Chat](https://github.com/coredevices/mobileapp/blob/main/iosApp/pebble-chat/make_pebble_chat.py#L200-L208). This bypasses the old date condition and its empty result branch. A phone may supply only whole seconds. Conversation activity, referenced-message dates and import time cannot establish the current message's date.
+
+If the root ID and nested conversation GUID are blank, the server produces a `local_` key from the conversation name (or display name) and sorted recipient projections. It uses the recipient display label when contact handles are absent. Participant order, the latest preview and read flags do not affect the key. The original GUID, names and recipients stay in properties. A rename or a change to contact data can split one chat. Identical names with indistinguishable members may merge. With neither a name nor participants the ID stays empty. A missing service stays unknown for both carrier texts and iMessage.
 
 ### What can the action actually export?
 
@@ -56,7 +62,7 @@ The static comparison used the system iOSSupport ChatKit App Intents catalog. Th
 
 ## Wire format
 
-The Shortcut reads the inclusive dates from `GET /v1/messages/window`. An empty timeline requests all supported history from 1970 onward. Repeat Each formats Date only when present. It coerces the Body property to text and serializes each Dictionary through Text, including entries without text. Combine Text joins up to 16 serialized dictionaries with newlines. The original search count is independent of serialization. Get Contents of URL posts these JSON fields to `/v1/messages/ingest`. Keep all records in search order and reuse the same signed window for the scan.
+The Shortcut reads the inclusive dates from `GET /v1/messages/window`. An empty timeline requests all supported history from 1970 onward. Each result projects its own date directly into the record. It coerces the Body property to text and serializes each Dictionary through Text, including entries without text. Combine Text joins up to 16 serialized dictionaries with newlines. The original search count is independent of serialization. Get Contents of URL posts these JSON fields to `/v1/messages/ingest`. Keep all records in search order and reuse the same signed window for the scan.
 
 ```json
 {
@@ -79,7 +85,7 @@ A missing, null or empty date stays unknown. Nonempty invalid dates, malformed J
 The repository tests verify the action graph, date predicate, placeholder questions, JSON field names and links. The CLI can verify file syntax and sharing signatures on macOS. Device behavior remains an explicit acceptance step.
 
 - On a dedicated test iPhone, try a synthetic SMS and an iMessage. Inspect **Repeat Item** properties in Shortcuts, particularly author, date, conversation identifier, service and direction. Verify an unsaved sender, a sent message, an attachment-only item, a group and a message containing quotes or multiple lines.
-- Compare the final parsed count with Count Items. Verify the original Date after a time-zone change, including milliseconds and offset. Confirm a missing Date bypasses Format Date and an unsaved SMS sender leaves direction unknown.
+- Compare the final parsed count with Count Items. Verify the original Date after a time-zone change, including the UTC offset and the precision the phone supplies. Confirm a missing Date bypasses Format Date and an unsaved SMS sender leaves direction unknown.
 - On a synthetic-only device put an image and a sticker between group texts. Check Repeat Item → Body and its Text conversion locally. Compare the entity's text representation only for diagnosis, since it may contain a summary. Confirm no substitute text, sender or current date is invented. Check that records 16, 17 and 32 produce the expected cumulative positions and a committed final receipt.
 - Exercise an empty range, a repeated range and a missed run. Confirm overlapping records keep the same ID. A failed upload must preserve the prior watermark. Recheck after a locked run and after reboot before trusting the schedule.
 - Check that no callbacks fire for the initial baseline. Subscribe, then receive a new synthetic message and run again. Verify the signed callback by ID. If the phone cannot supply conversation IDs or direction, keep the missing values explicit.

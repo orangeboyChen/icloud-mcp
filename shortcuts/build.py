@@ -112,13 +112,13 @@ def build():
     def close(uid):
         return action("conditional", GroupingIdentifier=uid, WFControlFlowMode=2)
 
-    # Never run Format Date on Nothing. A missing property stays empty.
-    has_date = condition("has-date", item("date"), 100)
-    date = action("format.date", WFDate=attachment(item("date")), WFDateFormatStyle="Custom",
-                  WFDateFormat="yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX", WFDateFormatLocale="en_US_POSIX")
-    action("conditional", GroupingIdentifier=has_date, WFControlFlowMode=1)
-    action("gettext", WFTextActionText=text(""))
-    formatted = close(has_date)
+    # Keep the property and date renderer on the same Repeat Item token.
+    # This avoids depending on the output of a separate If action.
+    message_date = output(loop, "Repeat Item", field("date"), {
+        "Type": "WFDateFormatVariableAggrandizement",
+        "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
+    })
+
     def project_list(path, columns):
         # Encode projections individually so display labels containing commas,
         # quotes or newlines cannot change the array boundaries.
@@ -177,7 +177,7 @@ def build():
     })
     metadata = action("dictionary", WFItems=dictionary(props))
     record = action("dictionary", WFItems=dictionary({
-        "date": text(output(formatted, "If Result")),
+        "date": text(message_date),
         "body": as_text("body"),
         "sender": as_text("author"),
         "properties": text(output(metadata, "Dictionary")),

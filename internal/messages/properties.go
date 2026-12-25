@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sort"
 	"strings"
 )
 
@@ -114,6 +115,52 @@ func bounded(value any, depth int) bool {
 	return true
 }
 
+// Find Messages can supply a label and participants without a conversation GUID.
+// These local grouping keys are hints. Never treat a contact label as a native ID.
+func conversationKey(props map[string]any) string {
+	conversation, _ := props["conversation"].(map[string]any)
+	if guid, _ := conversation["conversationGUID"].(string); strings.TrimSpace(guid) != "" {
+		return guid
+	}
+
+	var label string
+	for _, key := range []string{"conversationName", "displayName"} {
+		name, _ := conversation[key].(string)
+		if label = strings.TrimSpace(name); label != "" {
+			break
+		}
+	}
+	members, _ := props["recipients"].([]any)
+	peers := make([]string, 0, len(members))
+	for _, entry := range members {
+		person, _ := entry.(map[string]any)
+		var handles []string
+		for _, key := range []string{"phones", "emails"} {
+			raw, _ := person[key].(string)
+			for _, line := range strings.Split(raw, "\n") {
+				if value := strings.TrimSpace(line); value != "" {
+					handles = append(handles, key+":"+value)
+				}
+			}
+		}
+		if len(handles) == 0 {
+			if name, _ := person["display"].(string); strings.TrimSpace(name) != "" {
+				handles = append(handles, "display:"+strings.TrimSpace(name))
+			}
+		}
+		if len(handles) > 0 {
+			sort.Strings(handles)
+			peers = append(peers, strings.Join(handles, "\n"))
+		}
+	}
+	if label == "" && len(peers) == 0 {
+		return ""
+	}
+	sort.Strings(peers)
+	data, _ := json.Marshal([]any{label, peers})
+	return "local_" + digest(data)
+}
+
 func project(f *Fields) error {
 	if f.Properties == nil {
 		return nil
@@ -126,9 +173,7 @@ func project(f *Fields) error {
 		}
 	}
 	if f.ConversationID == "" {
-		if conversation, ok := f.Properties["conversation"].(map[string]any); ok {
-			f.ConversationID, _ = conversation["conversationGUID"].(string)
-		}
+		f.ConversationID = conversationKey(f.Properties)
 	}
 	if f.SourceID == "" {
 		f.SourceID, _ = f.Properties["GUID"].(string)
