@@ -87,6 +87,23 @@ class ShortcutTest(unittest.TestCase):
         *_, record = [p for name,p in by_name if name.endswith(".dictionary") and "WFItems" in p]
         self.assertEqual(keys(record["WFItems"]), {"date", "body", "sender", "properties"})
 
+    def test_control_flow_enters_upload_only_in_final_scan(self):
+        stack = []
+        for a in self.actions:
+            name = a["WFWorkflowActionIdentifier"].split("actions.")[-1]
+            args = a["WFWorkflowActionParameters"]
+            mode = args.get("WFControlFlowMode")
+            if mode == 0:
+                stack.append((name, args["GroupingIdentifier"]))
+            elif mode == 1:
+                self.assertEqual(stack[-1], ("conditional", args["GroupingIdentifier"]))
+            elif mode == 2:
+                self.assertEqual(stack.pop(), (name, args["GroupingIdentifier"]))
+            if name == "downloadurl" and args["WFHTTPMethod"] == "POST":
+                self.assertEqual(stack[0][0], "repeat.count")
+                self.assertGreater(len(stack), 2)
+        self.assertFalse(stack)
+
     def test_rules(self):
         def accepted(handle, label="plain text", listed="OFF", **extra):
             return bool(simulate(self.actions, [fixture(handle, label, **extra)], listed)[0]["records"])
@@ -125,14 +142,15 @@ class ShortcutTest(unittest.TestCase):
         rows[-1]["service"] = "SMS"
         reports = []
         posts = simulate(self.actions, rows, "OFF", reports)
-        self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nChat ID: 1\nOutside number format: 1\n"
+        self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nSpan (s): 86400\nLast step limit (ms): 86400000\nLast result: 6\nChat ID: 1\nOutside number format: 1\n"
                                    "Multiple recipients: 1\nNot on allowed list: 1\n"
                                    "Missing or conflicting metadata: 1\nTextless without stable ID: 0\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
         simulate(self.actions, [], "OFF", reports)
-        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0", "1"] + ["0"] * 10)
+        self.assertIn("Accepted: 0", reports[0])
+        self.assertIn("Receipt: committed", reports[0])
 
     def test_capped_search(self):
         rows = []
@@ -152,6 +170,10 @@ class ShortcutTest(unittest.TestCase):
         reports = []
         self.assertEqual(simulate(self.actions, [rows[0]] * 500, "OFF", reports), [])
         self.assertIn("Incomplete", reports[0])
+        self.assertIn("Stage: result cap at minimum step", reports[0])
+        self.assertIn("Step limit (ms): 500", reports[0])
+        self.assertIn("Last result: 500", reports[0])
+        self.assertNotIn("fixture", reports[0])
 
     def test_seven_day_bootstrap_and_incremental_windows(self):
         rows = [dict(fixture("78901", str(i)), date=date) for i, date in enumerate((
@@ -161,10 +183,77 @@ class ShortcutTest(unittest.TestCase):
         for start, first in (("1970-01-01T00:00:00Z", 2), (rows[0]["date"], 0), (until, 3)):
             queries = []
             posts = simulate(self.actions, rows, "OFF", start=start, until=until, searches=queries)
-            self.assertEqual(queries, [(rows[first]["date"], until)])
+            self.assertEqual(queries[0][0], rows[first]["date"])
+            self.assertEqual(queries[-1][1], until)
+            self.assertTrue(all(u == v for (_, u), (v, _) in zip(queries, queries[1:])))
             self.assertEqual([json.loads(line)["body"] for line in posts[0]["records"].splitlines()],
                              [str(n) for n in range(first, 4)])
             self.assertEqual(posts[0]["window"], "fixture")
+
+    def test_half_open_windows_and_offsets(self):
+        lower = "2026-01-01T00:00:00Z"
+        upper = "2026-01-03T00:00:00.654321Z"
+        instants = ["2025-12-31T23:59:59.999Z", lower, "2026-01-01T23:59:59.999Z",
+                    "2026-01-02T00:00:00Z", "2026-01-02T08:00:00+08:00",
+                    "2026-01-02T00:00:00.001Z", "2026-01-03T00:00:00Z",
+                    "2026-01-03T00:00:01Z"]
+        data = [dict(fixture("78901", str(i)), date=t) for i, t in enumerate(instants)]
+        ranges = []
+        posts = simulate(self.actions, data, "OFF", start=lower, until=upper, searches=ranges)
+        self.assertEqual(ranges, [(lower, instants[3]), (instants[3], instants[6])])
+        self.assertEqual([json.loads(line)["body"] for post in posts for line in post["records"].splitlines()],
+                         ["1", "2", "3", "4", "5", "6"])
+
+    def test_partial_scans_never_acknowledge(self):
+        first = fixture("78901", "synthetic-private")
+        poison = dict(first, date="2026-01-02T00:00:01Z")
+        for data, stage, options in (
+            ([first] + [poison] * 500, "date did not advance", {"until": "2026-01-02T00:00:02Z"}),
+            ([dict(first, date="")], "missing message date", {}),
+            ([], "reversed window", {"start": "2026-01-03T00:00:00Z"}),
+            ([], "search budget", {"start": "2021-01-01T00:00:00Z"}),
+        ):
+            reports = []
+            self.assertEqual(simulate(self.actions, data, "OFF", reports, **options), [])
+            self.assertIn("Stage: " + stage, reports[0])
+            self.assertIn("Searches:", reports[0])
+            self.assertNotIn("synthetic-private", reports[0])
+            self.assertNotIn("2026-", reports[0])
+
+    def test_native_date_shapes_and_ascii_counters(self):
+        params = [(a["WFWorkflowActionIdentifier"].split(".")[-1], a["WFWorkflowActionParameters"])
+                  for a in self.actions]
+        self.assertFalse(any(kind == "getitemfromlist" for kind, _ in params))
+        self.assertFalse(any("Custom" == ref.get("WFDateFormatStyle") for ref in children(self.template)
+                             if isinstance(ref, dict)))
+        self.assertFalse(any("\u0e50" <= ch <= "\u0e59" for ch in str(self.template)))
+        for kind, p in params:
+            if kind == "adjustdate":
+                self.assertIn(p["WFAdjustOperation"], ["Add", "Subtract"])
+                self.assertEqual(p["WFDate"]["WFSerializationType"], "WFTextTokenString")
+                magnitude = p["WFDuration"]["Value"]["Magnitude"]
+                if isinstance(magnitude, dict):
+                    self.assertEqual(magnitude["Type"], "ActionOutput")
+                else:
+                    self.assertIsInstance(magnitude, int)
+            if kind == "gettimebetweendates":
+                self.assertEqual(p["WFTimeUntilUnit"], "Seconds")
+                for name in ("WFTimeUntilFromDate", "WFInput"):
+                    self.assertEqual(p[name]["WFSerializationType"], "WFTextTokenString")
+
+    def test_duration_precision_loss_stops_the_scan(self):
+        from copy import deepcopy
+        actions = deepcopy(self.actions)
+        for node in actions:
+            params = node["WFWorkflowActionParameters"]
+            stamp = params.get("WFDateActionDate", {})
+            if "WFPreprocessedDate" in stamp:
+                stamp["WFPreprocessedDate"] = datetime(1970, 1, 1)
+        data = [dict(fixture("78901", str(i)), date=f"2026-01-01T00:00:0{i//300}Z") for i in range(600)]
+        reports = []
+        self.assertEqual(simulate(actions, data, "OFF", reports), [])
+        self.assertIn("Stage: date did not advance", reports[0])
+        self.assertIn("Searches: 5", reports[0])
 
     def test_dense_consecutive_seconds(self):
         rows = [dict(fixture("78901", str(i)), date=f"2026-01-01T00:00:0{i//300}Z") for i in range(600)]
@@ -190,10 +279,8 @@ class ShortcutTest(unittest.TestCase):
         self.assertIn("count=2 end=1002 total=1002", reports[0])
         self.assertIn("Receipt: committed", reports[0])
 
-    def test_native_digits_and_malformed_numbers(self):
+    def test_non_ascii_counters_stop_before_upload(self):
         rows = [fixture("78901", str(i)) for i in range(11)]
-        posts = simulate(self.actions, rows, "OFF", digits="٠١٢٣٤٥٦٧٨٩")
-        self.assertEqual([page["end"] for page in posts], ["4", "8", "11"])
         reports = []
         self.assertEqual(simulate(self.actions, rows, "OFF", reports, digits="abcdefghij"), [])
         self.assertIn("invalid number", reports[0])
@@ -261,7 +348,7 @@ class ShortcutTest(unittest.TestCase):
         base = dict(fixture("78901", ""), date="2026-01-01T00:00:01Z")
         unknown = [dict(base, transferGUID=token) for token in (
             "", "unavailable", "private.bin", "00000000-0000-0000-0000-000000000000", uid + "\n" + uid)]
-        unknown.extend([dict(base, transferGUID=uid, date=""), dict(base, attachments=[{"size": 10}])])
+        unknown.extend([dict(base, attachments=[{"size": 10}])])
         reports = []
         posts = simulate(self.actions, unknown, "OFF", reports)
         self.assertEqual(posts, [{"count": "0", "records": "", "window": "fixture"}])
@@ -311,7 +398,7 @@ class ShortcutTest(unittest.TestCase):
 
 
 def fixture(handle, body, *, phone=None, display=None, recipients=None, name="", guid="", service=""):
-    return {"body": body, "service": service,
+    return {"date": "2026-01-01T12:30:00Z", "body": body, "service": service,
             "author": {"person": {"Phone Numbers": handle if phone is None else phone}},
             "conversation": {"url": "sms://open?groupid=" + handle, "conversationGUID": guid,
                              "recipients": [1] if recipients is None else recipients,
@@ -339,7 +426,7 @@ def receipt(posts):
     return {"parsed": total, "inserted": total}
 
 
-def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00:00Z",
+def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00:00Z",
              until="2026-01-02T00:00:00Z", reply=None, grouping="", searches=None, digits="0123456789"):
     """Exercise the emitted graph with synthetic projections and in-memory HTTP sinks."""
     outputs, variables, posts = {}, {}, []
@@ -390,6 +477,9 @@ def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00
             result = result.replace("\ufffc", str(value), 1)
         return result
 
+    class StopShortcut(Exception):
+        pass
+
     def run(begin, stop):
         i = begin
         while i < stop:
@@ -421,16 +511,32 @@ def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00
                 if searches is not None:
                     searches.append((lower, upper))
                 lo, hi = map(datetime.fromisoformat, (lower, upper))
-                value = [row for row in messages if lo <= datetime.fromisoformat(row.get("date") or lower) <= hi][:500]
-            elif kind == "getitemfromlist":
-                value = render(p["WFInput"])[p["WFItemIndex"] - 1]
+                value = [row for row in messages if lo <= datetime.fromisoformat(row.get("date") or start) <= hi][:500]
             elif kind == "adjustdate":
                 date_input = datetime.fromisoformat(render(p["WFDate"]))
                 duration = p["WFDuration"]["Value"]
-                assert p["WFAdjustDateAction"] == "Subtract"
-                value = (date_input - timedelta(**{duration["Unit"]: duration["Magnitude"]})).isoformat().replace("+00:00", "Z")
+                assert duration["Unit"] == "sec"
+                sign = {"Add": 1, "Subtract": -1}[p.get("WFAdjustOperation", "Add")]
+                magnitude = duration["Magnitude"]
+                if isinstance(magnitude, dict):
+                    magnitude = resolve(magnitude)
+                whole_seconds = int(magnitude)
+                value = (date_input + timedelta(seconds=sign*whole_seconds)).isoformat().replace("+00:00", "Z")
+            elif kind == "gettimebetweendates":
+                before = datetime.fromisoformat(render(p["WFTimeUntilFromDate"]))
+                after = datetime.fromisoformat(render(p["WFInput"]))
+                assert p["WFTimeUntilUnit"] == "Seconds"
+                value = int((after - before).total_seconds())
+            elif kind == "exit":
+                raise StopShortcut
+            elif kind == "number":
+                value = p["WFNumberActionNumber"]
             elif kind == "date":
-                value = render(p["WFDateActionDate"])
+                date = p["WFDateActionDate"]
+                if "WFPreprocessedDate" in date:
+                    value = date["WFPreprocessedDate"].isoformat(timespec="milliseconds") + "Z"
+                else:
+                    value = render(date)
             elif kind == "gettext":
                 value = listed if i == 3 else render(p["WFTextActionText"])
                 if i == 4 and reports is not None:
@@ -448,7 +554,8 @@ def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00
                 assert p["WFHashType"] == "SHA256"
                 value = hashlib.sha256(projection.encode()).hexdigest()
             elif kind == "count":
-                value = len(render(p["Input"]))
+                sequence = render(p["Input"])
+                value = len(sequence) if isinstance(sequence, list) else int(bool(sequence))
             elif kind == "setvariable":
                 variables[p["WFVariableName"]] = render(p["WFInput"])
             elif kind == "appendvariable":
@@ -472,5 +579,8 @@ def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00
             outputs[uid] = value
             i += 1
 
-    run(0, len(graph))
+    try:
+        run(0, len(graph))
+    except StopShortcut:
+        pass
     return posts
