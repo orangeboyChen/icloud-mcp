@@ -142,7 +142,7 @@ class ShortcutTest(unittest.TestCase):
         rows[-1]["service"] = "SMS"
         reports = []
         posts = simulate(self.actions, rows, "OFF", reports)
-        self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nSpan (s): 86400\nLast step limit (ms): 86400000\nLast result: 6\nChat ID: 1\nOutside number format: 1\n"
+        self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nSpan (s): 86400\nCompleted ranges: 1\nLast step limit (ms): 86400000\nLast result: 6\nChat ID: 1\nOutside number format: 1\n"
                                    "Multiple recipients: 1\nNot on allowed list: 1\n"
                                    "Missing or conflicting metadata: 1\nTextless without stable ID: 0\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
@@ -191,6 +191,33 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0]["count"], "0")
         self.assertIn("Searches: 7", reports[0])
+
+    def test_collapsed_native_ticks_cannot_commit_a_week(self):
+        from copy import deepcopy
+        graph = deepcopy(self.actions)
+        for node in graph:
+            params = node["WFWorkflowActionParameters"]
+            if params.get("WFTimeUntilUnit") == "Total Time":
+                node["WFWorkflowActionIdentifier"] = "is.workflow.actions.number"
+                node["WFWorkflowActionParameters"] = {"UUID": params["UUID"], "WFNumberActionNumber": 0}
+        reports, queries = [], []
+        posts = simulate(graph, [], "OFF", reports, start="1970-01-01T00:00:00Z", searches=queries)
+        self.assertEqual((queries, posts), ([], []))
+        self.assertIn("cursor and remaining span disagree", reports[0])
+        self.assertIn("Searches: 0", reports[0])
+
+    def test_premature_final_branch_blocks_even_empty_receipts(self):
+        from copy import deepcopy
+        graph = deepcopy(self.actions)
+        for node in graph:
+            params = node["WFWorkflowActionParameters"]
+            if params.get("WFCondition") == 2 and params.get("WFNumberValue") == 0:
+                params["WFNumberValue"] = 10**15
+        reports, queries = [], []
+        posts = simulate(graph, [], "OFF", reports, start="1970-01-01T00:00:00Z", searches=queries)
+        self.assertEqual(posts, [])
+        self.assertEqual(len(queries), 1)
+        self.assertIn("fewer than seven completed ranges", reports[0])
 
     def test_empty_first_sync_has_a_finite_cursor(self):
         for suffix, expected in (("Z", 7), (".000001Z", 8), (".999999Z", 8)):
@@ -348,7 +375,7 @@ class ShortcutTest(unittest.TestCase):
         reports = []
         self.assertEqual(simulate(actions, data, "OFF", reports), [])
         self.assertIn("Stage: date did not advance", reports[0])
-        self.assertIn("Searches: 5", reports[0])
+        self.assertIn("Searches: 4", reports[0])
 
     def test_dense_consecutive_seconds(self):
         rows = [dict(fixture("78901", str(i)), date=f"2026-01-01T00:00:0{i//300}Z") for i in range(600)]

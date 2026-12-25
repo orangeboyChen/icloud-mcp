@@ -287,15 +287,23 @@ def build():
     epoch = condition("bootstrap", output(sentinel, "Text"), 4, WFConditionalActionString="1970-01-01T00:00:00Z")
     # First sync is constructed, never inferred from elapsed-time rounding.
     assign("Lower", adjust(floor_end, 604800, "Subtract"))
+    assign("Bootstrap", number_value(1))
     assign("Span", number_value(604800))
+    # Plan the week independently of the native duration conversion.
+    assign("Remaining", number_value(604800000000))
+    tail = positive("bootstrap-tail", end_fraction)
+    assign("Remaining", number_value(604801000000))
+    close(tail)
     assign("FirstTick", math(end_ticks, "-", 604800000000))
     action("conditional", GroupingIdentifier=epoch, WFControlFlowMode=1)
+    assign("Bootstrap", zero)
     assign("Lower", start)
     assign("Span", seconds(start, floor_end))
     assign("FirstTick", math(micros(start), "+", fraction("from")))
     reversed_range = positive("reversed", math(variable("FirstTick"), "-", end_ticks))
     fail("reversed window")
     close(reversed_range)
+    assign("Remaining", math(micros(variable("Stop")), "-", micros(start)))
     close(epoch)
     lower, upper = variable("Lower"), variable("Upper")
     for label, bound in (("from", lower), ("until", until)):
@@ -303,17 +311,14 @@ def build():
         action("conditional", GroupingIdentifier=present, WFControlFlowMode=1)
         fail("missing " + label + " bound")
         close(present)
-    # Use integer ticks for all cursor decisions. Get Time Between Dates
+    # Use integer microseconds for cursor decisions. Get Time Between Dates
     # in Seconds is a duration token, not a portable If comparison operand.
     # Wide bounds cover the whole-second Find predicate. Signed bounds
     # (FirstTick / end_ticks) still govern what is serialized.
     stop_tick = micros(until)
-    assign("Remaining", math(stop_tick, "-", micros(lower)))
     scan = str(uuid.uuid5(NAMESPACE, "scan-ranges")).upper()
     reset("Attempts")
     action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
-    action("appendvariable", WFVariableName="Attempts", WFInput=attachment(output(one, "Text")))
-    assign("Searches", count_items(variable("Attempts")))
     # A previous Set Variable may have retained the prior cursor across
     # Repeat. Verify coverage again before another Find or a final receipt.
     observed = math(stop_tick, "-", micros(lower))
@@ -380,6 +385,8 @@ def build():
                 WFContentItemSortOrder="Oldest First")
 
     result_count = count_items(output(found, "Messages"))
+    action("appendvariable", WFVariableName="Attempts", WFInput=attachment(output(one, "Text")))
+    assign("Searches", count_items(variable("Attempts")))
     assign("Found", result_count)
     saturated = condition("saturated", result_count, 2, WFNumberValue=499)
     # Never stage a capped result. Retry from the same lower bound.
@@ -542,6 +549,24 @@ def build():
     assign("Advanced", math(variable("Advanced"), "+", variable("Step")))
     assign("Level", zero)
     action("conditional", GroupingIdentifier=advance, WFControlFlowMode=1)
+    # Prove completion independently of the branch which selected Upper.
+    # Even a bad numeric If must not turn one wide Find into a week of coverage.
+    width = math(edge_tick, "-", micros(lower))
+    unchecked = math(variable("Remaining"), "-", width)
+    covered = condition("covered-tail", output(action("number", WFNumberActionNumber=attachment(unchecked)), "Number"),
+                        4, WFNumberValue=0)
+    action("conditional", GroupingIdentifier=covered, WFControlFlowMode=1)
+    fail("uncovered tail")
+    close(covered)
+    excess = positive("oversized-tail", math(width, "-", step_ticks))
+    fail("oversized final interval")
+    close(excess)
+    bootstrap = condition("verify-bootstrap", variable("Bootstrap"), 4, WFNumberValue=1)
+    enough = condition("minimum-week", count_items(variable("Ranges")), 2, WFNumberValue=6)
+    action("conditional", GroupingIdentifier=enough, WFControlFlowMode=1)
+    fail("fewer than seven completed ranges")
+    close(enough)
+    close(bootstrap)
     total = action("count", Input=attachment(selected), WFCountType="Items")
     wire_total = decimal(output(total, "Count"))
     zero_text = output(action("gettext", WFTextActionText=text("0")), "Text")
@@ -634,6 +659,7 @@ def build():
 
     summary = text("Retrieved: ", bucket_size("Retrieved"),
                    "\nSearches: ", variable("Searches"), "\nSpan (s): ", variable("Span"),
+                   "\nCompleted ranges: ", bucket_size("Ranges"),
                    "\nLast step limit (ms): ", variable("Step"), "\nLast result: ", variable("Found"),
                    "\nChat ID: ", bucket_size("GroupID"),
                    "\nOutside number format: ", bucket_size("Format"),
