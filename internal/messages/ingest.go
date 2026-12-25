@@ -31,8 +31,11 @@ var errInvalid = errors.New("invalid batch")
 // One timeline per deployment. The Shortcut has no reliable per-device identifier.
 // Message stores the first accepted fields for a stable message ID. Overlap does not overwrite a row.
 type Message struct {
-	ID     string `gorm:"primaryKey" json:"id"`
-	Fields `gorm:"embedded"`
+	ID string `gorm:"primaryKey" json:"id"`
+	// ReimportID records the current fallback digest for messages whose published
+	// primary key predates rename-safe grouping. Keep existing MCP and event IDs.
+	ReimportID string `gorm:"index" json:"-"`
+	Fields     `gorm:"embedded"`
 }
 
 // Fields contains only values exported by the phone. Missing metadata stays missing.
@@ -49,8 +52,9 @@ type Fields struct {
 
 // The singleton serializes imports. Through is only a legacy-compatible event baseline marker.
 type checkpoint struct {
-	ID      int `gorm:"primaryKey;autoIncrement:false"`
-	Through time.Time
+	GroupingVersion int
+	ID              int `gorm:"primaryKey;autoIncrement:false"`
+	Through         time.Time
 }
 
 // window is a short-lived, signed date range bound to the ingest key.
@@ -386,6 +390,9 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 		}
 		notify := s.events != nil && w.Token != "" && !state.Through.IsZero() && w.From.After(time.Unix(0, 0))
 		commit := func(items []Message) error {
+			if err := resolveReimports(tx, items); err != nil {
+				return err
+			}
 			var added []Message
 			for _, row := range items {
 				insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)

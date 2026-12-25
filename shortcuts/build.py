@@ -171,6 +171,9 @@ def build():
         "recipients": project_list(("conversation", "recipients"), {
             k: [field("person"), *steps] for k, steps in person_fields.items()}),
         "conversationAttributes": project_list(("conversation", "attributes"), {"value": [string]}),
+        # A conversation URL can carry the original groupid when the GUID is blank.
+        "conversationURL": text(output(loop, "Repeat Item", field("conversation"),
+                                       coerce("WFURLContentItem"), string)),
         "conversation": dictionary({k: as_text("conversation", k) for k in (
             "conversationGUID", "conversationName", "displayName", "previewText", "dateLastActive")}),
         "conversationIsRead": as_text("conversation", "isRead"),

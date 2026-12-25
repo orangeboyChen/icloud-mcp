@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -115,14 +116,40 @@ func bounded(value any, depth int) bool {
 	return true
 }
 
-// Find Messages can supply a label and participants without a conversation GUID.
-// These local grouping keys are hints. Never treat a contact label as a native ID.
+// Treat the projection as untrusted text. Never open a link or use a message link
+// as a conversation ID. Only the Messages open action can supply a group key.
+func groupKey(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "sms" || u.Host != "open" || u.User != nil || u.Path != "" {
+		return ""
+	}
+	values, err := url.ParseQuery(strings.ReplaceAll(u.RawQuery, "+", "%2B"))
+	if err != nil || len(values["groupid"]) != 1 {
+		return ""
+	}
+	id := strings.TrimSpace(values.Get("groupid"))
+	if id == "" {
+		return ""
+	}
+	return "group_" + digest([]byte(id))
+}
+
 func conversationKey(props map[string]any) string {
 	conversation, _ := props["conversation"].(map[string]any)
 	if guid, _ := conversation["conversationGUID"].(string); strings.TrimSpace(guid) != "" {
 		return guid
 	}
+	raw, _ := props["conversationURL"].(string)
+	if id := groupKey(raw); id != "" {
+		return id
+	}
+	return participantKey(props, false)
+}
 
+// The former local ID included the mutable label even when peers were available.
+// Reproduce it only for recognizing rows written by that exporter.
+func participantKey(props map[string]any, legacy bool) string {
+	conversation, _ := props["conversation"].(map[string]any)
 	var label string
 	for _, key := range []string{"conversationName", "displayName"} {
 		name, _ := conversation[key].(string)
@@ -157,6 +184,9 @@ func conversationKey(props map[string]any) string {
 		return ""
 	}
 	sort.Strings(peers)
+	if !legacy && len(peers) > 0 {
+		label = ""
+	}
 	data, _ := json.Marshal([]any{label, peers})
 	return "local_" + digest(data)
 }

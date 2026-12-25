@@ -89,6 +89,18 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(keys(record["WFItems"]),{"date","body","sender","conversation_id","properties"})
         self.assertEqual(set(keys(record["WFItems"])),set(json.loads((ROOT/"shortcuts/example.json").read_text())["messages"][0]))
 
+    def test_conversation_url_is_projected_from_the_conversation_entity(self):
+        metadata = [a["WFWorkflowActionParameters"]["WFItems"] for a in self.actions
+                    if a["WFWorkflowActionIdentifier"].endswith(".dictionary")
+                    and "WFItems" in a["WFWorkflowActionParameters"]][-2]
+        fields = metadata["Value"]["WFDictionaryFieldValueItems"]
+        url = next(f for f in fields if f["WFKey"]["Value"]["string"] == "conversationURL")
+        ref, = url["WFValue"]["Value"]["attachmentsByRange"].values()
+        prop, url_type, text_type = ref["Aggrandizements"]
+        self.assertEqual(prop["PropertyName"], "conversation")
+        self.assertEqual(url_type["CoercionItemClass"], "WFURLContentItem")
+        self.assertEqual(text_type["CoercionItemClass"], "WFStringContentItem")
+
     def test_nullable_projection_and_ordered_pages(self):
         def params(name):
             return [(i,a["WFWorkflowActionParameters"]) for i,a in enumerate(self.actions)

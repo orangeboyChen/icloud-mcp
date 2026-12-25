@@ -330,6 +330,47 @@ var _ = Describe("PostgreSQL import", func() {
 		_, err = s.window(canceled, now)
 		Expect(err).To(HaveOccurred())
 	})
+	It("keeps a thread across title and membership changes when Messages supplies a group URL", func() {
+		props := map[string]any{"conversationURL": "sms://open?groupid=chat123&body=fixture", "conversation": map[string]any{"conversationName": "test"}}
+		key := conversationKey(props)
+		Expect(key).To(HavePrefix("group_"))
+		props["conversationURL"] = "sms://open?groupid=chat%31%32%33"
+		props["conversation"] = map[string]any{"displayName": "renamed"}
+		props["recipients"] = []any{map[string]any{"display": "changed"}}
+		Expect(conversationKey(props)).To(Equal(key))
+		props["conversationURL"] = "sms://open?groupid=chat987"
+		Expect(conversationKey(props)).NotTo(Equal(key))
+		Expect(groupKey("sms://open?groupid=+123")).To(Equal(groupKey("sms://open?groupid=%2B123")))
+		for _, bad := range []string{"", "https://example.invalid/?groupid=x", "sms://open?groupid=", "sms://open?groupid=x&groupid=y", "sms://open?groupid=%xx", "sms://open?addresses=fixture"} {
+			Expect(groupKey(bad)).To(BeEmpty())
+		}
+	})
+	It("upgrades old grouping keys without changing an exposed message ID or replaying an insert", func(ctx SpecContext) {
+		props := map[string]any{"conversation": map[string]any{"conversationName": "first"}, "recipients": []any{map[string]any{"phones": "101\n202"}}}
+		f := Fields{Date: new(time.Now().UTC().Truncate(time.Microsecond)), Body: "synthetic", ConversationID: participantKey(props, true), Properties: props}
+		original, err := normalize(f)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.db.Create(&original).Error).To(Succeed())
+		Expect(s.db.Model(&checkpoint{ID: 1}).Update("grouping_version", 0).Error).To(Succeed())
+		Expect(migrate(ctx, s.db)).To(Succeed())
+		Expect(migrate(ctx, s.db)).To(Succeed())
+		stored, err := s.Get(ctx, original.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stored.ConversationID).NotTo(Equal(f.ConversationID))
+		f.ConversationID = ""
+		props["conversation"] = map[string]any{"conversationName": "second"}
+		props["recipients"] = []any{map[string]any{"phones": "202\n101"}}
+		replay, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{f}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(replay.Inserted).To(BeZero())
+		f.Body = "next"
+		observed, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{f}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(observed.Inserted).To(Equal(1))
+		page, err := s.List(ctx, Filter{ConversationID: stored.ConversationID, Limit: 5})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(page.Messages).To(HaveLen(2))
+	})
 	It("groups synthetic direct and group chats with empty GUIDs using the original message time", func(ctx SpecContext) {
 		w, err := s.window(ctx, time.Now())
 		Expect(err).NotTo(HaveOccurred())
@@ -346,7 +387,7 @@ var _ = Describe("PostgreSQL import", func() {
 		lines := strings.Join([]string{
 			row("", "Fixture", single, "one"),
 			row("Team", "Team", single+"\n"+other, "two"),
-			row("Team", "Team", other+"\n"+single, "three"),
+			row("Renamed", "Renamed", other+"\n"+single, "three"),
 			row("Team", "Team", other, "four"),
 		}, "\n")
 		result, err := s.save(ctx, []byte(encode(batch{Window: w.Token, Records: &lines, Count: "4"})), "")

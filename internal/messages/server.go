@@ -67,7 +67,10 @@ func migrate(ctx context.Context, db *gorm.DB) error {
 		if err := tx.AutoMigrate(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}); err != nil {
 			return err
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&checkpoint{ID: 1}).Error
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&checkpoint{ID: 1}).Error; err != nil {
+			return err
+		}
+		return migrateConversationKeys(tx)
 	})
 }
 
