@@ -132,7 +132,7 @@ def build():
         action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    for bucket in ("Prefix", "Excluded", "Ambiguous", "Selected"):
+    for bucket in ("Prefix", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "Selected"):
         reset(bucket)
     selected = {"Type": "Variable", "VariableName": "Selected"}
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
@@ -192,7 +192,7 @@ def build():
     recipients = action("count", Input=attachment(item("conversation", "recipients")), WFCountType="Items")
     multiple = condition("multiple", output(recipients, "Count"), 2, WFNumberValue=1)
     marker = action("gettext", WFTextActionText=text("1"))
-    action("appendvariable", WFVariableName="Excluded", WFInput=attachment(output(marker, "Text")))
+    action("appendvariable", WFVariableName="Multiple", WFInput=attachment(output(marker, "Text")))
     action("conditional", GroupingIdentifier=multiple, WFControlFlowMode=1)
 
     # The phone can render one number twice. Only identical repetitions pass.
@@ -229,10 +229,10 @@ def build():
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
     action("appendvariable", WFVariableName="Selected", WFInput=attachment(output(serialized, "Text")))
     reject_else(verified, "Ambiguous")
-    reject_else(allowed, "Excluded")
+    reject_else(allowed, "Unlisted")
     close(multiple)
-    reject_else(address_ok, "Excluded")
-    reject_else(valid_url, "Excluded")
+    reject_else(address_ok, "Format")
+    reject_else(valid_url, "GroupID")
     reject_else(known, "Ambiguous")
     reject_else(tagged, "Prefix")
     action("nothing")
@@ -287,12 +287,21 @@ def build():
     def rejected(bucket):
         return count_items({"Type": "Variable", "VariableName": bucket})
 
-    summary = text("Retrieved: ", count_items(output(found, "Messages")),
+    retrieved = count_items(output(found, "Messages"))
+    summary = text("Retrieved: ", retrieved,
                    "\nPrefix rejected: ", rejected("Prefix"),
-                   "\nGroup or number rejected: ", rejected("Excluded"),
+                   "\nChat ID: ", rejected("GroupID"),
+                   "\nOutside number format: ", rejected("Format"),
+                   "\nMultiple recipients: ", rejected("Multiple"),
+                   "\nNot on allowed list: ", rejected("Unlisted"),
                    "\nMissing or conflicting metadata: ", rejected("Ambiguous"),
                    "\nAccepted: ", output(total, "Count"))
+    possible_cap = condition("possible-cap", retrieved, 4, WFNumberValue=500)
+    counts = action("gettext", WFTextActionText=summary)
+    action("showresult", Text=text("Possible search cap. Check a smaller date range.\n", output(counts, "Text")))
+    action("conditional", GroupingIdentifier=possible_cap, WFControlFlowMode=1)
     action("showresult", Text=summary)
+    close(possible_cap)
     close(debug)
     action("nothing")
     return {

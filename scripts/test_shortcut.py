@@ -123,13 +123,14 @@ class ShortcutTest(unittest.TestCase):
         rows[-1]["service"] = "SMS"
         reports = []
         posts = simulate(self.actions, rows, "OFF", reports)
-        self.assertEqual(reports, ["Retrieved: 6\nPrefix rejected: 1\nGroup or number rejected: 3\n"
+        self.assertEqual(reports, ["Retrieved: 6\nPrefix rejected: 1\nChat ID: 1\nOutside number format: 1\n"
+                                   "Multiple recipients: 1\nNot on allowed list: 0\n"
                                    "Missing or conflicting metadata: 1\nAccepted: 1"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
         simulate(self.actions, [], "OFF", reports)
-        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0"] * 5)
+        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0"] * 8)
 
     def test_filtered_pages(self):
         for n in (0, 1, 3, 4, 5, 8, 9):
