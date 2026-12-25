@@ -41,6 +41,12 @@ Apple [introduced Find Message and Find Conversation](https://support.apple.com/
 
 The template uses Message body, date, author, service and conversation projections. It checks conversation recipients, display name, name, GUID and URL locally. Only body, date, canonical direct conversation URL and optional UUID-shaped message GUID or message URL are serialized. It omits contact cards, participant lists, previews, referenced messages, files and reactions. Missing IDs stay empty. A message GUID identifies one message only.
 
+## Large searches
+
+The phone treats 500 or more results as potentially truncated even with the limit switch off. It discards that result, uses the date of item 250 to narrow the search, and retries. For each smaller complete interval it filters locally and resumes from the split second through the original upper bound. All messages in the split second belong to the later interval. The final upper bound is inclusive. Only completed intervals contribute to Retrieved. All pages share the original signed window and filtered total.
+
+The phone sends no POST until the scan completes. A missing or stationary split, a saturated timestamp, or exhaustion of the 512-search budget leaves the scan incomplete and sends no receipt. Smaller silent caps and Messages omissions are undetectable. Large backfills may exceed device runtime or server window lifetime. On an isolated device check a synthetic history spanning more than 500 rows, including equal dates around the split. Verify the date projection, inclusive bounds, Searches above one and the last synthetic record on the device. Graph simulation cannot validate iOS date parsing or search behavior.
+
 ## Wire format
 
 The Shortcut reads the inclusive dates from `GET /v1/messages/window`. An empty timeline requests all supported history from 1970 onward. Find Messages may still scan the entire range locally. Only matching serialized dictionaries count toward the total. Combine Text joins up to four selected records per request. A scan without matches sends only the window, zero count and empty records. A zero receipt does not advance the latest stored date, so the phone may rescan excluded history.
@@ -59,7 +65,7 @@ A pending receipt means the server staged the page in PostgreSQL. Only an ordere
 
 ## Local counts
 
-For a manual run set the fourth Text action to `ON`. After the last successful request, Show Result displays the number returned by Find Messages, chat IDs, unsupported number formats, multiple recipients, eligible number formats outside the allowlist, missing or conflicting metadata, and accepted rows. Each row counts once at its first failed gate. Exactly 500 results triggers a local warning even with the Find Messages limit disabled. This is a diagnostic hint only. On a synthetic device compare the same fixed interval with two smaller disjoint searches in Find Messages using only Count. If their sum exceeds the original count the larger search omitted rows. HTTP pagination cannot recover rows absent from the search. Unrecognized thread URLs count as ambiguous. These counts describe the current date window before server deduplication. They cannot recover a previous run or count rows iOS omitted. Only the normal filtered payload and paging fields go to the server. The report contains no identifiers or bodies. Restore `OFF` before unattended runs to avoid a modal prompt.
+For a manual run set the fourth Text action to `ON`. After the last successful request, Show Result displays unique scan positions (Retrieved), local Find Messages calls (Searches), chat IDs, unsupported number formats, multiple recipients, eligible number formats outside the allowlist, missing or conflicting metadata, and accepted rows. Each row counts once at its first failed gate. Unrecognized thread URLs count as ambiguous. These counts describe the current date window before server deduplication. They cannot recover a previous run or count rows iOS omitted. Only the normal filtered payload and paging fields go to the server. The report contains no identifiers or bodies. Restore `OFF` before unattended runs to avoid a modal prompt.
 
 ## Device checklist
 

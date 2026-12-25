@@ -123,14 +123,33 @@ class ShortcutTest(unittest.TestCase):
         rows[-1]["service"] = "SMS"
         reports = []
         posts = simulate(self.actions, rows, "OFF", reports)
-        self.assertEqual(reports, ["Retrieved: 6\nChat ID: 1\nOutside number format: 1\n"
+        self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nChat ID: 1\nOutside number format: 1\n"
                                    "Multiple recipients: 1\nNot on allowed list: 1\n"
                                    "Missing or conflicting metadata: 1\nAccepted: 1"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
         simulate(self.actions, [], "OFF", reports)
-        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0"] * 7)
+        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0", "1"] + ["0"] * 6)
+
+    def test_capped_search(self):
+        rows = []
+        for i in range(1251):
+            row = fixture("78901" if i % 100 == 0 else "123", str(i))
+            row["date"] = f"2026-01-01T00:{i//120:02}:{i//2%60:02}Z"
+            rows.append(row)
+        for length in (499, 500, 501, 1251):
+            reports = []
+            posts = simulate(self.actions, rows[:length], "OFF", reports)
+            bodies = [json.loads(line)["body"] for post in posts for line in post["records"].splitlines()]
+            self.assertEqual(bodies, [str(i) for i in range(0, length, 100)])
+            self.assertEqual(posts[-1]["end"], posts[-1]["total"])
+            self.assertTrue(reports[0].startswith(f"Retrieved: {length}\n"))
+            searches = int(re.search(r"Searches: ([0-9]+)", reports[0])[1])
+            self.assertEqual(searches > 1, length >= 500)
+        reports = []
+        self.assertEqual(simulate(self.actions, [rows[0]] * 500, "OFF", reports), [])
+        self.assertIn("Incomplete", reports[0])
 
     def test_filtered_pages(self):
         for n in (0, 1, 3, 4, 5, 8, 9):
@@ -211,9 +230,13 @@ def simulate(actions, messages, listed, reports=None):
             kind, p = graph[i]
             uid = p["UUID"]
             value = []
-            if kind in ("repeat.each", "conditional"):
+            if kind in ("repeat.each", "repeat.count", "conditional"):
                 end = ends[p["GroupingIdentifier"]]
-                if kind == "repeat.each":
+                if kind == "repeat.count":
+                    for iteration in range(1, p["WFRepeatCount"] + 1):
+                        outputs[uid] = (iteration, None)
+                        run(i + 1, end)
+                elif kind == "repeat.each":
                     for index, item in enumerate(render(p["WFInput"]), 1):
                         outputs[uid] = (index, item)
                         run(i + 1, end)
@@ -226,7 +249,14 @@ def simulate(actions, messages, listed, reports=None):
                         run(alternatives[p["GroupingIdentifier"]] + 1, end)
                 i = end
             elif kind.endswith(".MessageEntity"):
-                value = messages
+                predicate, = p["WFContentItemFilter"]["Value"]["WFActionParameterFilterTemplates"]
+                lower = render(predicate["Values"]["Date"])
+                upper = render(predicate["Values"]["AnotherDate"])
+                value = [row for row in messages if lower <= row.get("date", lower) <= upper][:500]
+            elif kind == "getitemfromlist":
+                value = render(p["WFInput"])[p["WFItemIndex"] - 1]
+            elif kind == "date":
+                value = render(p["WFDateActionDate"])
             elif kind == "gettext":
                 value = listed if i == 3 else render(p["WFTextActionText"])
                 if i == 4 and reports is not None:
@@ -252,7 +282,7 @@ def simulate(actions, messages, listed, reports=None):
                 if p["WFHTTPMethod"] == "POST":
                     posts.append(render(p["WFJSONValues"]))
                 else:
-                    value = {"window": "fixture"}
+                    value = {"window": "fixture", "from": "1970-01-01T00:00:00Z", "until": "2099-01-01T00:00:00Z"}
             elif kind == "detect.dictionary":
                 value = render(p["WFInput"])
             elif kind not in ("comment", "nothing", "date"):

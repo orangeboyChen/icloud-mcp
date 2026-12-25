@@ -112,41 +112,9 @@ def build():
 
     start, end = [action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(read_window(k)))
                   for k in ("from", "until")]
-    date_filter = {"Property": "date", "Operator": 1003, "Removable": True,
-                   "Values": {"Date": attachment(output(start, "Date")),
-                              "AnotherDate": attachment(output(end, "Date"))}}
-    found = add("com.apple.MobileSMS.MessageEntity",
-                AppIntentDescriptor={"BundleIdentifier": "com.apple.MobileSMS", "TeamIdentifier": "0000000000",
-                                     "Name": "Messages", "AppIntentIdentifier": "MessageEntity",
-                                     "ActionRequiresAppInstallation": True},
-                WFContentItemFilter={"WFSerializationType": "WFContentPredicateTableTemplate", "Value": {
-                    "WFActionParameterFilterPrefix": 1, "WFContentPredicateBoundedDate": False,
-                    "WFActionParameterFilterTemplates": [date_filter]}},
-                WFContentItemLimitEnabled=False, WFContentItemSortProperty="date",
-                WFContentItemSortOrder="Oldest First")
-
     def reset(name):
         empty = action("nothing")
         action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
-
-    # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    for bucket in ("GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "Selected"):
-        reset(bucket)
-    selected = {"Type": "Variable", "VariableName": "Selected"}
-    group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
-    loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
-                  WFInput=attachment(output(found, "Messages")))
-
-    def item(*names):
-        return output(loop, "Repeat Item", *(field(name) for name in names))
-
-    def coerce(kind):
-        return {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": kind}
-
-    string = coerce("WFStringContentItem")
-
-    def plain(*names):
-        return output(loop, "Repeat Item", *(field(name) for name in names), string)
 
     def condition(label, ref, comparison, **params):
         uid = str(uuid.uuid5(NAMESPACE, label)).upper()
@@ -171,6 +139,89 @@ def build():
         action("appendvariable", WFVariableName=bucket, WFInput=attachment(output(marker, "Text")))
         close(gate)
 
+    def variable(name):
+        return {"Type": "Variable", "VariableName": name}
+
+    def assign(name, ref):
+        action("setvariable", WFVariableName=name, WFInput=attachment(ref))
+
+    def count_items(ref):
+        return output(action("count", Input=attachment(ref), WFCountType="Items"), "Count")
+
+    def iso(ref):
+        return dict(ref, Aggrandizements=ref.get("Aggrandizements", []) + [{
+            "Type": "WFDateFormatVariableAggrandizement",
+            "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
+        }])
+
+    # Explicit variables avoid implicit Repeat Results carrying rejected entities.
+    for bucket in ("Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "Selected"):
+        reset(bucket)
+    selected = {"Type": "Variable", "VariableName": "Selected"}
+    # Never filter or send a saturated result. Narrow it at a real message
+    # timestamp and retry the left interval first, independent of sort direction.
+    one = action("gettext", WFTextActionText=text("1"))
+    assign("Searching", output(one, "Text"))
+    reset("Complete")
+    reset("Boundary")
+    assign("Lower", output(start, "Date"))
+    assign("Upper", output(end, "Date"))
+    scan = str(uuid.uuid5(NAMESPACE, "scan-ranges")).upper()
+    scan_loop = action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
+    active = condition("active", count_items(variable("Searching")), 4, WFNumberValue=1)
+    assign("Searches", output(scan_loop, "Repeat Index"))
+    date_filter = {"Property": "date", "Operator": 1003, "Removable": True,
+                   "Values": {"Date": attachment(variable("Lower")),
+                              "AnotherDate": attachment(variable("Upper"))}}
+    found = add("com.apple.MobileSMS.MessageEntity",
+                AppIntentDescriptor={"BundleIdentifier": "com.apple.MobileSMS", "TeamIdentifier": "0000000000",
+                                     "Name": "Messages", "AppIntentIdentifier": "MessageEntity",
+                                     "ActionRequiresAppInstallation": True},
+                WFContentItemFilter={"WFSerializationType": "WFContentPredicateTableTemplate", "Value": {
+                    "WFActionParameterFilterPrefix": 1, "WFContentPredicateBoundedDate": False,
+                    "WFActionParameterFilterTemplates": [date_filter]}},
+                WFContentItemLimitEnabled=False, WFContentItemSortProperty="date",
+                WFContentItemSortOrder="Oldest First")
+
+    saturated = condition("saturated", count_items(output(found, "Messages")), 2, WFNumberValue=499)
+    middle = action("getitemfromlist", WFInput=attachment(output(found, "Messages")),
+                    WFItemSpecifier="Item At Index", WFItemIndex=250)
+    pivot = iso(output(middle, "Item from List", field("date")))
+    pivot_text = action("gettext", WFTextActionText=text(pivot))
+    # Reject invalid or stationary pivots instead of retrying the same
+    # saturated second until iOS terminates the automation.
+    edges = text(output(pivot_text, "Text"), "\n", iso(variable("Lower")), "\n", iso(variable("Upper")))
+    progress = matches(edges, r"\A([0-9]{4}-[^\n]+)\n(?!\1\n)[^\n]+\n(?!\1\z)[^\n]+\z")
+    split = require_one("valid-pivot", progress)
+    earlier = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(output(pivot_text, "Text")))
+    assign("Upper", output(earlier, "Date"))
+    assign("Boundary", output(pivot_text, "Text"))
+    action("conditional", GroupingIdentifier=split, WFControlFlowMode=1)
+    reset("Searching")
+    close(split)
+    action("conditional", GroupingIdentifier=saturated, WFControlFlowMode=1)
+
+    group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
+    loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
+                  WFInput=attachment(output(found, "Messages")))
+
+    def item(*names):
+        return output(loop, "Repeat Item", *(field(name) for name in names))
+
+    def coerce(kind):
+        return {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": kind}
+
+    string = coerce("WFStringContentItem")
+
+    def plain(*names):
+        return output(loop, "Repeat Item", *(field(name) for name in names), string)
+
+    # The right interval owns the whole split second, including ties.
+    # An empty boundary marks the final inclusive interval.
+    message_date = iso(item("date"))
+    boundary = matches(text(message_date, "\n", variable("Boundary")), r"\A([^\n]+)\n\1\z")
+    owned = condition("owned", count_items(boundary), 4, WFNumberValue=0)
+    action("appendvariable", WFVariableName="Retrieved", WFInput=attachment(output(one, "Text")))
     # A chat... URL fails before looking at any participant or author.
     thread = action("gettext", WFTextActionText=text(output(
         loop, "Repeat Item", field("conversation"), coerce("WFURLContentItem"), string)))
@@ -203,11 +254,6 @@ def build():
     body = action("gettext", WFTextActionText=text(plain("body")))
     # Only these two restricted ID projections and the validated direct thread
     # may reach the optional server metadata. Do not serialize a Message entity.
-    message_date = output(loop, "Repeat Item", field("date"), {
-        "Type": "WFDateFormatVariableAggrandizement",
-        "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
-    })
-
     guid = matches(text(plain("GUID")), r"\A" + UUID + r"\z")
     message_url = matches(text(output(loop, "Repeat Item", coerce("WFURLContentItem"), string)),
                           r"\Asms://open\?message-guid=" + UUID + r"\z")
@@ -228,9 +274,26 @@ def build():
     reject_else(address_ok, "Format")
     reject_else(valid_url, "GroupID")
     reject_else(known, "Ambiguous")
+    close(owned)
     action("nothing")
     action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
+    final = condition("final-range", count_items(variable("Boundary")), 4, WFNumberValue=0)
+    marker = action("gettext", WFTextActionText=text("1"))
+    assign("Complete", output(marker, "Text"))
+    reset("Searching")
+    action("conditional", GroupingIdentifier=final, WFControlFlowMode=1)
+    assign("Lower", variable("Upper"))
+    assign("Upper", output(end, "Date"))
+    reset("Boundary")
+    close(final)
+    close(saturated)
+    close(active)
+    action("nothing")
+    action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=2)
+
+    # A stalled split or exhausted scan must not send even an empty receipt.
+    complete = condition("complete", count_items(variable("Complete")), 4, WFNumberValue=1)
     # Count only the allowed dictionaries, then page this exact list in order.
     total = action("count", Input=attachment(selected), WFCountType="Items")
     nonempty = condition("nonempty", output(total, "Count"), 2, WFNumberValue=0)
@@ -274,27 +337,22 @@ def build():
     # Opt-in modal after the final POST. Only counts reach this display.
     debug = require_one("diagnostics", matches(text(output(diagnostics, "Text")), r"\AON\z"))
 
-    def count_items(ref):
-        return output(action("count", Input=attachment(ref), WFCountType="Items"), "Count")
+    def bucket_size(bucket):
+        return count_items(variable(bucket))
 
-    def rejected(bucket):
-        return count_items({"Type": "Variable", "VariableName": bucket})
-
-    retrieved = count_items(output(found, "Messages"))
-    summary = text("Retrieved: ", retrieved,
-                   "\nChat ID: ", rejected("GroupID"),
-                   "\nOutside number format: ", rejected("Format"),
-                   "\nMultiple recipients: ", rejected("Multiple"),
-                   "\nNot on allowed list: ", rejected("Unlisted"),
-                   "\nMissing or conflicting metadata: ", rejected("Ambiguous"),
+    summary = text("Retrieved: ", bucket_size("Retrieved"),
+                   "\nSearches: ", variable("Searches"),
+                   "\nChat ID: ", bucket_size("GroupID"),
+                   "\nOutside number format: ", bucket_size("Format"),
+                   "\nMultiple recipients: ", bucket_size("Multiple"),
+                   "\nNot on allowed list: ", bucket_size("Unlisted"),
+                   "\nMissing or conflicting metadata: ", bucket_size("Ambiguous"),
                    "\nAccepted: ", output(total, "Count"))
-    possible_cap = condition("possible-cap", retrieved, 4, WFNumberValue=500)
-    counts = action("gettext", WFTextActionText=summary)
-    action("showresult", Text=text("Possible search cap. Check a smaller date range.\n", output(counts, "Text")))
-    action("conditional", GroupingIdentifier=possible_cap, WFControlFlowMode=1)
     action("showresult", Text=summary)
-    close(possible_cap)
     close(debug)
+    action("conditional", GroupingIdentifier=complete, WFControlFlowMode=1)
+    action("showresult", Text=text("Incomplete search. No records sent. Check the date range and retry."))
+    close(complete)
     action("nothing")
     return {
         "WFWorkflowActions": actions,
