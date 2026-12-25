@@ -22,7 +22,15 @@ export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@$name-db:5432/postgr
 docker run -d --rm --name "$name" --network "$network" -p 127.0.0.1::8080 \
   --read-only --cap-drop ALL -e DATABASE_URL -e INGEST_API_KEY -e MCP_API_KEY "$image" >/dev/null
 addr=$(docker port "$name" 8080/tcp)
-curl --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 --fail "http://$addr/healthz"
+# Docker can publish the port before the service has finished its migrations.
+for attempt in {1..45}; do
+  if curl -fs --connect-timeout 2 --max-time 3 "http://$addr/healthz"; then break; fi
+  if [[ "$attempt" == 45 ]] || [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" != true ]]; then
+    echo 'Service failed to become healthy.' >&2
+    exit 1
+  fi
+  sleep 1
+done
 python3 - "$addr" <<'PY'
 import json, os, sys, urllib.request, urllib.error
 
@@ -37,6 +45,10 @@ read = "MCP_API_KEY"
 window = call("/v1/messages/window", write)
 sample = {"body": 'synthetic "multi-line"\n🍊', "date": window["until"]}
 payload = {"records": json.dumps(sample,ensure_ascii=False), "count": "1", "window":window["window"]}
+# Simulate an older phone that serialized an attachment as an empty body.
+attachment = {"date":window["until"], "body":""}
+legacy = {"records":json.dumps(attachment), "count":"1", "window":window["window"]}
+assert call("/v1/messages/ingest",write,legacy)["inserted"] == 0
 for attempt in range(2):
     result = call("/v1/messages/ingest", write, payload)
     assert result["received"] == result["inserted"] == 1
