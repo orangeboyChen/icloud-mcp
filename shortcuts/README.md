@@ -61,7 +61,9 @@ Only the final complete interval can reach a POST. The repeat exits immediately 
 
 ## Wire format
 
-The Shortcut reads the inclusive dates from `GET /v1/messages/window`. The template normalizes fractional UTC wire timestamps to whole seconds before the two initial Date actions to avoid locale-dependent timezone loss. The fractional tail can appear in the next inclusive scan. The server token is never rewritten. Only the exact epoch sentinel (`1970-01-01T00:00:00Z`) starts a seven-day local bootstrap ending at the server's `until`. The phone subtracts 604,800 seconds from that date and keeps the signed window unchanged. An actual epoch row is indistinguishable from the sentinel. With any other start the complete inclusive interval is searched, including long outages. If no dated notification is stored the next bootstrap rolls forward with server time. Only matching serialized dictionaries count toward the total. Combine Text joins up to four selected records per request. A scan without matches sends only the window, zero count and empty records. A zero receipt does not advance the latest stored date, so the phone may rescan excluded history.
+The Shortcut reads the inclusive dates from `GET /v1/messages/window`. The Date actions consume whole UTC seconds because the system parser can lose the zone on fractional input. The phone preserves the decimal suffix separately. It rounds the search lower bound down and the upper bound up for Find Messages only. After the unchanged direct-thread and number checks it compares the native message time in integer microseconds with the inclusive signed bounds before projecting Body. The timestamp sent uses those same microseconds. Rows earlier or later by one microsecond are excluded before counting or staging. The signed token stays unchanged.
+
+An empty timeline returns the epoch sentinel. A direct Text equality check selects bootstrap, with a fixed 604,800-second lookback from the server's end. This path never runs the incremental reversed-window check. Any other checkpoint retains the full gap, including its fractional part. Equal bounds are valid. A genuinely reversed range aborts the scan. A stored row exactly at the epoch is indistinguishable from this sentinel. The zero receipt leaves the cursor unchanged.
 
 ```json
 {
@@ -84,6 +86,8 @@ For a manual run set the fourth Text action to `ON`. After the last attempted re
 ## Synthetic validation
 
 The macOS check used an in-memory system WorkflowKit controller. It substituted fixed search projections, Match Text outcomes and URL transport. The generated date actions, conditions, loops and dictionaries ran on the Mac. A loopback fixture supplied the synthetic GET window and checked the generated POST dictionaries. Empty bootstrap covered seven days, a dense case narrowed four capped searches before paging 18 synthetic rows as 4/4/4/4/2, and a fifth capped result stopped without a POST. These checks do not validate Messages queries, iOS permission prompts, the Match Text intent or the network action on iPhone.
+
+A second Mac fixture exercised a fractional checkpoint and cutoff on the generated native arithmetic and request projection. The two adjacent instants outside the window produced zero rows while the endpoints and two inside neighbors retained their six fractional digits. Messages and transport were substituted, and the inaccessible Match Text intent used equivalent synthetic projections. A Mac fixture cannot confirm how an iPhone resolves the date field or whether the OS supplies the same precision.
 
 ## Device checklist
 

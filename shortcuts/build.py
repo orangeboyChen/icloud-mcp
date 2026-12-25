@@ -120,13 +120,17 @@ def build():
         parsed = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(output(utc, "Updated Text")))
         return output(parsed, "Date")
 
-    start, until = window_date("from"), window_date("until")
 
     def reset(name):
         empty = action("nothing")
         action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
 
     def condition(label, ref, comparison, **params):
+        # Variables set in opposite branches do not carry a static type
+        # on every importer. A Number action fixes the comparison operand.
+        if ref["Type"] == "Variable":
+            concrete = action("number", WFNumberActionNumber=attachment(ref))
+            ref = output(concrete, "Number")
         uid = str(uuid.uuid5(NAMESPACE, label)).upper()
         action("conditional", GroupingIdentifier=uid, WFControlFlowMode=0, WFCondition=comparison,
                WFInput={"Type": "Variable", "Variable": attachment(ref)}, **params)
@@ -199,6 +203,58 @@ def build():
             "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
         }])
 
+    def math(left, op, right):
+        operand = attachment(right) if isinstance(right, dict) else right
+        node = action("math", WFInput=attachment(left), WFMathOperation=op, WFMathOperand=operand)
+        return output(node, "Calculation Result")
+
+    def positive(label, ref):
+        # Calculate can yield numbers or measurements. Give If a concrete
+        # Number token so its numeric comparison survives action import.
+        typed = action("number", WFNumberActionNumber=attachment(ref))
+        return condition(label, output(typed, "Number"), 2, WFNumberValue=0)
+
+    def micros(date):
+        # Seconds drops fractions. Total Time coerced to Number preserves the
+        # native NSDate interval. Round only after scaling to Postgres ticks.
+        interval = action("gettimebetweendates", WFTimeUntilFromDate=text(origin),
+                          WFInput=text(date), WFTimeUntilUnit="Total Time")
+        numeric = {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFNumberContentItem"}
+        raw = output(interval, "Time Between Dates", numeric)
+        scalar = action("number", WFNumberActionNumber=attachment(raw))
+        scaled = math(output(scalar, "Number"), "×", 1000000)
+        rounded = action("round", WFInput=attachment(scaled), WFRoundTo="Ones Place", WFRoundMode="Normal")
+        return output(rounded, "Rounded Number")
+
+    def fraction(key):
+        # Go's RFC3339Nano omits trailing zeroes. Pad on the right so .5,
+        # .500 and .500000 all have the same integer microsecond value.
+        raw = action("text.replace", WFInput=text(read_window(key)),
+                     WFReplaceTextFind=r"\A[^.\n]+(?:\.([0-9]{1,6}))?Z\z", WFReplaceTextReplace="$1",
+                     WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+        padded = action("text.replace", WFInput=text(output(raw, "Updated Text"), "000000"),
+                        WFReplaceTextFind=r"\A([0-9]{6})[0-9]*\z", WFReplaceTextReplace="$1",
+                        WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+        six = output(padded, "Updated Text")
+        return output(action("number", WFNumberActionNumber=text(six)), "Number")
+
+    def wire_date(stamp, ticks):
+        # ISO 8601 in Shortcuts emits whole seconds. Restore all six places
+        # using the same ticks that passed the signed-window check.
+        mod = action("math", WFInput=attachment(ticks), WFMathOperation="…",
+                     WFScientificMathOperation="Modulus", WFScientificMathOperand=1000000)
+        padded = decimal(math(output(mod, "Calculation Result"), "+", 1000000))
+        digits = matches(text(padded), r"(?<=\A1)[0-9]{6}\z")
+        formatted = require_one("ascii-date", digits)
+        action("conditional", GroupingIdentifier=formatted, WFControlFlowMode=1)
+        fail("invalid timestamp precision")
+        close(formatted)
+        stamp_text = action("text.replace", WFInput=text(iso(stamp)),
+                            WFReplaceTextFind=r"(?:\.[0-9]+)?(?=Z\z|[+-][0-9]{2}:[0-9]{2}\z)",
+                            WFReplaceTextReplace=text(".", digits), WFReplaceTextRegularExpression=True,
+                            WFReplaceTextCaseSensitive=True)
+        return output(stamp_text, "Updated Text")
+
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
     for bucket in ("Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "NoIdentity", "Selected"):
         reset(bucket)
@@ -208,10 +264,36 @@ def build():
     zero = number_value(0)
     for name in ("Searches", "Span", "Step", "Found", "Level"):
         assign(name, zero)
-    epoch = require_one("bootstrap", matches(text(read_window("from")), r"\A1970-01-01T00:00:00Z\z"))
-    assign("Lower", adjust(until, 604800, "Subtract"))
+    source = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text("1970-01-01T00:00:00Z"))
+    origin = output(source, "Date")
+    for k in ("from", "until"):
+        valid_wire = require_one("rfc3339-" + k, matches(text(read_window(k)),
+            r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z\z"))
+        action("conditional", GroupingIdentifier=valid_wire, WFControlFlowMode=1)
+        fail("invalid " + k + " field")
+        close(valid_wire)
+    start, until = window_date("from"), window_date("until")
+    end_fraction = fraction("until")
+    floor_end = until
+    end_ticks = math(micros(floor_end), "+", end_fraction)
+    assign("Stop", floor_end)
+    partial = condition("partial-end", end_fraction, 2, WFNumberValue=0)
+    assign("Stop", adjust(floor_end, 1))
+    close(partial)
+    until = variable("Stop")
+    sentinel = action("gettext", WFTextActionText=text(read_window("from")))
+    epoch = condition("bootstrap", output(sentinel, "Text"), 4, WFConditionalActionString="1970-01-01T00:00:00Z")
+    # First sync is constructed, never inferred from elapsed-time rounding.
+    assign("Lower", adjust(floor_end, 604800, "Subtract"))
+    assign("Span", number_value(604800))
+    assign("FirstTick", math(end_ticks, "-", 604800000000))
     action("conditional", GroupingIdentifier=epoch, WFControlFlowMode=1)
     assign("Lower", start)
+    assign("Span", seconds(start, floor_end))
+    assign("FirstTick", math(micros(start), "+", fraction("from")))
+    reversed_range = positive("reversed", math(variable("FirstTick"), "-", end_ticks))
+    fail("reversed window")
+    close(reversed_range)
     close(epoch)
     lower, upper = variable("Lower"), variable("Upper")
     for label, bound in (("from", lower), ("until", until)):
@@ -219,14 +301,6 @@ def build():
         action("conditional", GroupingIdentifier=present, WFControlFlowMode=1)
         fail("missing " + label + " bound")
         close(present)
-    assign("Span", seconds(lower, until))
-
-    # Native Seconds truncates toward zero. For a <= b the elapsed time
-    # from a to b + 1s is at least one whole second, even for exact ties.
-    valid = condition("ordered-bounds", seconds(lower, adjust(until, 1)), 2, WFNumberValue=0)
-    action("conditional", GroupingIdentifier=valid, WFControlFlowMode=1)
-    fail("reversed window")
-    close(valid)
     scan = str(uuid.uuid5(NAMESPACE, "scan-ranges")).upper()
     reset("Attempts")
     action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
@@ -244,8 +318,7 @@ def build():
             anchor = text("1970-01-01T00:00:00.500Z")
             anchor["WFPreprocessedDate"] = datetime(1970, 1, 1, 0, 0, 0, 500000)
             half = action("date", WFDateActionMode="Specified Date", WFDateActionDate=anchor)
-            origin = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text("1970-01-01T00:00:00Z"))
-            offset = seconds(output(origin, "Date"), lower)
+            offset = seconds(origin, lower)
             assign("Candidate", adjust(output(half, "Date"), offset))
         else:
             assign("Candidate", adjust(lower, duration))
@@ -320,7 +393,6 @@ def build():
         return output(loop, "Repeat Item", *(field(name) for name in names), string)
 
     # Retain the entity Date as a Date for the comparison. ISO is wire-only.
-    message_date = iso(item("date"))
     dated = require_one("date-present", item("date"))
     action("conditional", GroupingIdentifier=dated, WFControlFlowMode=1)
     fail("missing message date")
@@ -364,6 +436,16 @@ def build():
     allowed = require_one("authorized", matches(text(output(normalized, "Text"), "\n", listed), ALLOWED))
     verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
 
+    # The search predicate covers whole seconds. Before reading Body,
+    # enforce both signed edges on the original typed message timestamp.
+    tick = micros(item("date"))
+    before_start = positive("before-start", math(variable("FirstTick"), "-", tick))
+    action("nothing")
+    action("conditional", GroupingIdentifier=before_start, WFControlFlowMode=1)
+    after_end = positive("after-end", math(tick, "-", end_ticks))
+    action("nothing")
+    action("conditional", GroupingIdentifier=after_end, WFControlFlowMode=1)
+    message_date = wire_date(item("date"), tick)
     body = action("gettext", WFTextActionText=text(plain("body")))
     # Preserve only legacy identity projections independently confirmed by the
     # service thread. Never serialize an arbitrary author label or contact.
@@ -415,6 +497,8 @@ def build():
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
     action("appendvariable", WFVariableName="Selected", WFInput=attachment(output(serialized, "Text")))
     reject_else(identified, "NoIdentity")
+    close(after_end)
+    close(before_start)
     reject_else(verified, "Ambiguous")
     reject_else(allowed, "Unlisted")
     close(multiple)

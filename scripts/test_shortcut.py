@@ -190,6 +190,46 @@ class ShortcutTest(unittest.TestCase):
                              [str(n) for n in range(first, 4)])
             self.assertEqual(posts[0]["window"], "fixture")
 
+    def test_signed_fractional_bounds(self):
+        for suffix in ("5", "50", "500000", "500001", "000001", "999999"):
+            first = 500000 if suffix in ("5", "50") else int(suffix)
+            start = "2026-01-01T12:00:00." + suffix + "Z"
+            until = "2026-01-01T12:00:01.250001Z"
+            base = datetime.fromisoformat("2026-01-01T12:00:00Z")
+            times = [base + timedelta(microseconds=n) for n in (first - 1, first, first + 1, 1250000, 1250001, 1250002)]
+            rows = [dict(fixture("78901", str(i)), date=t.isoformat()) for i,t in enumerate(times)]
+            posts = simulate(self.actions, rows, "OFF", start=start, until=until)
+            got = [json.loads(line) for page in posts for line in page["records"].splitlines()]
+            self.assertEqual([r["body"] for r in got], ["1", "2", "3", "4"])
+            self.assertEqual([datetime.fromisoformat(r["date"]) for r in got], times[1:5])
+            self.assertEqual(posts[0]["total"], "4")
+
+    def test_first_sync_does_not_call_the_incremental_order_check(self):
+        actions = [(a["WFWorkflowActionIdentifier"], a["WFWorkflowActionParameters"]) for a in self.actions]
+        bootstrap, = [p for _, p in actions if p.get("WFConditionalActionString") == "1970-01-01T00:00:00Z"]
+        self.assertEqual(bootstrap["WFCondition"], 4)
+        until = "2026-01-02T00:00:00.500001Z"
+        base = datetime.fromisoformat(until) - timedelta(days=7)
+        data = [dict(fixture("78901", str(i)), date=t.isoformat()) for i, t in enumerate(
+            (base - timedelta(microseconds=1), base, datetime.fromisoformat(until),
+             datetime.fromisoformat(until) + timedelta(microseconds=1)))]
+        reports = []
+        posts = simulate(self.actions, data, "OFF", reports, start="1970-01-01T00:00:00Z", until=until)
+        self.assertIn("Span (s): 604800", reports[0])
+        self.assertEqual([json.loads(row)["body"] for row in posts[0]["records"].splitlines()], ["1", "2"])
+
+    def test_equal_and_reversed_subsecond_checkpoints(self):
+        instant = "2026-01-01T12:00:00.500000Z"
+        rows = [dict(fixture("78901", "same-tick"), date=instant)]
+        page, = simulate(self.actions, rows, "OFF", start=instant, until=instant)
+        self.assertEqual(page["count"], "1")
+        self.assertEqual(datetime.fromisoformat(json.loads(page["records"])["date"]), datetime.fromisoformat(instant))
+        reports, queries = [], []
+        self.assertEqual(simulate(self.actions, rows, "OFF", reports, start=instant,
+                                  until="2026-01-01T12:00:00.499999Z", searches=queries), [])
+        self.assertFalse(queries)
+        self.assertIn("Stage: reversed window", reports[0])
+
     def test_half_open_windows_and_offsets(self):
         lower = "2026-01-01T00:00:00Z"
         upper = "2026-01-03T00:00:00.654321Z"
@@ -200,7 +240,7 @@ class ShortcutTest(unittest.TestCase):
         data = [dict(fixture("78901", str(i)), date=t) for i, t in enumerate(instants)]
         ranges = []
         posts = simulate(self.actions, data, "OFF", start=lower, until=upper, searches=ranges)
-        self.assertEqual(ranges, [(lower, instants[3]), (instants[3], instants[6])])
+        self.assertEqual(ranges, [(lower, instants[3]), (instants[3], instants[6]), (instants[6], instants[7])])
         self.assertEqual([json.loads(line)["body"] for post in posts for line in post["records"].splitlines()],
                          ["1", "2", "3", "4", "5", "6"])
 
@@ -237,7 +277,7 @@ class ShortcutTest(unittest.TestCase):
                 else:
                     self.assertIsInstance(magnitude, int)
             if kind == "gettimebetweendates":
-                self.assertEqual(p["WFTimeUntilUnit"], "Seconds")
+                self.assertIn(p["WFTimeUntilUnit"], ("Seconds", "Total Time"))
                 for name in ("WFTimeUntilFromDate", "WFInput"):
                     self.assertEqual(p[name]["WFSerializationType"], "WFTextTokenString")
 
@@ -332,7 +372,7 @@ class ShortcutTest(unittest.TestCase):
         keys = set()
         for record, transfer in zip(first, transfers):
             self.assertEqual(record["body"], "")
-            self.assertEqual(record["date"], timestamp)
+            self.assertEqual(datetime.fromisoformat(record["date"]), datetime.fromisoformat(timestamp))
             digest = hashlib.sha256(("messages-transfer-v1:" + transfer).encode()).hexdigest()
             self.assertEqual(json.loads(record["properties"]["attachments"]), {"sha256": digest})
             keys.add(record["properties"].pop("attachments"))
@@ -451,6 +491,8 @@ def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00
                 value = value.get("url", "")
             elif prop.get("CoercionItemClass") == "WFStringContentItem" and isinstance(value, dict):
                 value = value.get("text", "")
+            elif prop.get("WFDateFormatStyle") == "ISO 8601" and value:
+                value = datetime.fromisoformat(value).isoformat(timespec="seconds").replace("+00:00", "Z")
             elif prop.get("WFDateFormatStyle") == "Custom" and value:
                 value = datetime.fromisoformat(value).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             elif "DictionaryKey" in prop:
@@ -498,7 +540,7 @@ def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00
                         run(i + 1, end)
                 else:
                     left = render(p["WFInput"]["Variable"])
-                    right = p["WFNumberValue"]
+                    right = p.get("WFNumberValue", p.get("WFConditionalActionString"))
                     if {4: left == right, 2: left > right}[p["WFCondition"]]:
                         run(i + 1, alternatives.get(p["GroupingIdentifier"], end))
                     elif p["GroupingIdentifier"] in alternatives:
@@ -525,12 +567,28 @@ def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00
             elif kind == "gettimebetweendates":
                 before = datetime.fromisoformat(render(p["WFTimeUntilFromDate"]))
                 after = datetime.fromisoformat(render(p["WFInput"]))
-                assert p["WFTimeUntilUnit"] == "Seconds"
-                value = int((after - before).total_seconds())
+                interval = (after - before).total_seconds()
+                value = int(interval) if p["WFTimeUntilUnit"] == "Seconds" else interval
+            elif kind == "math":
+                operation = p["WFMathOperation"]
+                lhs = render(p["WFInput"])
+                rhs = p["WFScientificMathOperand"] if operation == "…" else p["WFMathOperand"]
+                if isinstance(rhs, dict):
+                    rhs = render(rhs)
+                if operation == "…":
+                    assert p["WFScientificMathOperation"] == "Modulus"
+                    value = lhs % rhs
+                else:
+                    value = {"+": lhs + rhs, "-": lhs - rhs, "×": lhs * rhs}[operation]
+            elif kind == "round":
+                value = round(render(p["WFInput"]))
             elif kind == "exit":
                 raise StopShortcut
             elif kind == "number":
                 value = p["WFNumberActionNumber"]
+                if isinstance(value, dict):
+                    parsed = render(value)
+                    value = int(parsed) if isinstance(parsed, str) else parsed
             elif kind == "date":
                 date = p["WFDateActionDate"]
                 if "WFPreprocessedDate" in date:
@@ -547,7 +605,10 @@ def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00
                 pattern = p["WFMatchTextPattern"].replace(r"\z", r"\Z")
                 value = [m[0] for m in re.finditer(pattern, render(p["text"]))]
             elif kind == "text.replace":
-                replacement = re.sub(r"\$(\d)", r"\\g<\1>", p["WFReplaceTextReplace"])
+                repl = p["WFReplaceTextReplace"]
+                if isinstance(repl, dict):
+                    repl = render(repl)
+                replacement = re.sub(r"\$(\d)", r"\\g<\1>", repl)
                 value = re.sub(p["WFReplaceTextFind"].replace(r"\z", r"\Z"), replacement, render(p["WFInput"]))
             elif kind == "hash":
                 projection = render(p["WFInput"])
