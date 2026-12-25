@@ -191,16 +191,37 @@ def build():
         "conversation": dictionary(conversation),
         "conversationIsRead": as_text("conversation", "isRead"),
     })
-    metadata = action("dictionary", WFItems=dictionary(props))
+    # Keep metadata as a dictionary so its JSON does not incur another layer of escaping.
     record = action("dictionary", WFItems=dictionary({
         "date": text(message_date),
         "body": as_text("body"),
         "sender": as_text("author"),
-        "properties": text(output(metadata, "Dictionary")),
+        "properties": dictionary(props),
         "conversation_id": as_text("conversation", "conversationGUID"),
     }))
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
-    action("appendvariable", WFVariableName="Page", WFInput=attachment(output(serialized, "Text")))
+    # Only match generated ASCII keys at object boundaries. JSON escapes quotes
+    # in body text and JSON-lines values, so neither can mimic a member here.
+    # Nested projections contain only text. A missing referenced message can
+    # therefore be dropped as a unit without touching an attachment list.
+    key = r'\s*"[A-Za-z_][A-Za-z0-9_]*"\s*:\s*'
+    blank = r'(?:""|null)'
+    # Two fixed levels: record -> properties -> optional dictionary. No
+    # recursive pattern or unescaping of strings supplied by the phone.
+    for _ in range(2):
+        member = key + blank + r'\s*'
+        empty_object = r'\{\s*(?:' + member + r'(?:,' + member + r')*)?\}'
+        blank = '(?:' + blank + '|' + empty_object + ')'
+    member = key + blank + r'\s*'
+    # First remove empty members with a following comma. Then remove the last
+    # empty member with its preceding comma, or leave {} for a singleton.
+    compact = output(serialized, "Text")
+    for pattern in (r'(?<=[{,])' + member + ',', r'(?:,|(?<=\{))' + member + r'(?=\})'):
+        step = action("text.replace", WFInput=text(compact), WFReplaceTextFind=pattern,
+                      WFReplaceTextReplace="", WFReplaceTextRegularExpression=True,
+                      WFReplaceTextCaseSensitive=True)
+        compact = output(step, "Updated Text")
+    action("appendvariable", WFVariableName="Page", WFInput=attachment(compact))
     page = {"Type": "Variable", "VariableName": "Page"}
     size = action("count", Input=attachment(page), WFCountType="Items")
 

@@ -1,6 +1,7 @@
 """Check the unsigned artifact without access to Shortcuts or any private messages."""
 import json
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -90,10 +91,13 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(set(keys(record["WFItems"])),set(json.loads((ROOT/"shortcuts/example.json").read_text())["messages"][0]))
 
     def test_conversation_url_is_projected_from_the_conversation_entity(self):
-        metadata = [a["WFWorkflowActionParameters"]["WFItems"] for a in self.actions
-                    if a["WFWorkflowActionIdentifier"].endswith(".dictionary")
-                    and "WFItems" in a["WFWorkflowActionParameters"]][-2]
-        fields = metadata["Value"]["WFDictionaryFieldValueItems"]
+        record = [a["WFWorkflowActionParameters"]["WFItems"] for a in self.actions
+                  if a["WFWorkflowActionIdentifier"].endswith(".dictionary")
+                  and "WFItems" in a["WFWorkflowActionParameters"]][-1]
+        items = record["Value"]["WFDictionaryFieldValueItems"]
+        props = next(f for f in items if f["WFKey"]["Value"]["string"] == "properties")
+        self.assertEqual(props["WFItemType"], 1)
+        fields = props["WFValue"]["Value"]["WFDictionaryFieldValueItems"]
         message = next(f for f in fields if f["WFKey"]["Value"]["string"] == "messageURL")
         entity, = message["WFValue"]["Value"]["attachmentsByRange"].values()
         self.assertEqual(entity["OutputName"], "Repeat Item")
@@ -105,6 +109,52 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(prop["PropertyName"], "conversation")
         self.assertEqual(url_type["CoercionItemClass"], "WFURLContentItem")
         self.assertEqual(text_type["CoercionItemClass"], "WFStringContentItem")
+
+    def test_sparse_records_before_paging(self):
+        def params(suffix):
+            return [a["WFWorkflowActionParameters"] for a in self.actions
+                    if a["WFWorkflowActionIdentifier"].endswith("." + suffix)]
+
+        replacements = params("text.replace")
+        self.assertEqual(len(replacements), 2)
+        previous = params("gettext")[-1]["UUID"]
+        for step in replacements:
+            ref, = step["WFInput"]["Value"]["attachmentsByRange"].values()
+            self.assertEqual(ref["OutputUUID"], previous)
+            self.assertTrue(step["WFReplaceTextRegularExpression"])
+            self.assertTrue(step["WFReplaceTextCaseSensitive"])
+            self.assertEqual(step["WFReplaceTextReplace"], "")
+            previous = step["UUID"]
+        self.assertEqual(params("appendvariable")[-1]["WFInput"]["Value"]["OutputUUID"], previous)
+
+        def compact(record, indent):
+            raw = json.dumps(record, ensure_ascii=False, indent=indent)
+            for step in replacements:
+                raw = re.sub(step["WFReplaceTextFind"], step["WFReplaceTextReplace"], raw)
+            return json.loads(raw)
+
+        for indent in [None, 2]:
+            for bits in range(16):
+                keys = ("date", "body", "sender", "conversation_id")
+                row = {k: k if bits & (1 << i) else "" for i, k in enumerate(keys)}
+                expected = {k: v for k, v in row.items() if v}
+                self.assertEqual(compact(row, indent), expected)
+            blank = {"author": {"display": "", "emails": ""}, "GUID": None,
+                     "referencedMessage": {"date": "", "body": ""}}
+            self.assertEqual(compact({"date": "", "properties": blank, "body": "ok"}, indent),
+                             {"body": "ok"})
+            recipients = json.dumps({"display": 'abc, "test":""', "emails": ""})
+            body = '🍊 {\n"GUID":"","body":null} ' + recipients + ' \\'
+            properties = {"GUID":"", "service":None, "isRead":False, "size":0, "subject":" ",
+                          "author":{"display":"fixture","phones":"","emails":""},
+                          "recipients":recipients,"referencedMessage":{"body":"","date":""},
+                          "attachments":'{"name":"fixture.png","size":0}', "reaction":""}
+            row = {"sender":"", "properties":properties, "body":body,"conversation_id":""}
+            self.assertEqual(compact(row, indent), {"body":body, "properties":{
+                "isRead":False, "size":0, "subject":" ", "author":{"display":"fixture"},
+                "recipients":recipients, "attachments":properties["attachments"]}})
+            row["body"] = ""
+            self.assertEqual(compact(row, indent)["properties"]["attachments"], properties["attachments"])
 
     def test_escaped_pages_and_metadata_excerpts(self):
         matches = [a["WFWorkflowActionParameters"] for a in self.actions

@@ -83,6 +83,8 @@ The Shortcut reads the inclusive dates from `GET /v1/messages/window`. An empty 
 }
 ```
 
+Before sending each page the template embeds `properties` as a nested dictionary. This avoids escaping a dictionary as text inside another dictionary. Older exporters that send `properties` as text still work. Two Replace Text actions remove optional empty strings, nulls and blank subdictionaries from each generated record. They match the template's ASCII keys at dictionary boundaries, up to the two nested dictionary levels emitted here. Escaped strings, including JSON lines for recipients and attachments, remain opaque. Whitespace in text, false and zero are preserved. Every item still counts, including an attachment with no body. The page envelope and its zero-result acknowledgement retain their original shape.
+
 Each page declares its item count, cumulative one-based `end` and overall `total` as decimal text. A numeric count is also accepted. The decoder checks the number of JSON objects, including pretty-printed dictionaries and entries later ignored. Empty scans send a signed zero count and empty or omitted records. Older one-shot clients can omit both paging fields. The native [array example](example.json) is available for history uploads.
 
 A pending receipt means the server staged the page in PostgreSQL. Only an ordered final page with `end == total` commits the scan and any event jobs. Retry identical bytes or restart with a fresh window after an interruption. Staged content is private and eligible for cleanup on subsequent paged imports after 24 hours. Keep the search unlimited. Paging bounds HTTP payloads, but iOS still has to find and iterate the full range. If the phone silently excludes results before Count, the server cannot detect them.
@@ -92,6 +94,9 @@ Shortcuts can render a Boolean as localized Text. For read and audio flags, the 
 A missing, null or empty date stays unknown. Nonempty invalid dates, malformed JSON, unsupported fields, out-of-range dates and count mismatches reject the request. Check `parsed`, `ignored`, `missing_date`, `missing_body`, `received` and `inserted`. Missing-field counts describe retained observations before deduplication. A blank Author can occur with an unsaved number. Apple's release notes provide no verified alternate sender-number property. Conversation members can include multiple people and contact conversion cannot establish authorship. The exporter leaves absent authors blank and direction unknown. A blank Body alone cannot identify the media type or prove a projection failure.
 
 ## Device checklist
+
+- Compare the combined record count against Count Items with synthetic text, embedded JSON-looking strings, an unknown date, an unread flag and a textless attachment. Check that both Replace Text actions use regular expressions and an empty replacement. Inspect the final page before posting. Verify nested properties, literal quotes, blank rows, attachment fields and localized flags. Compare the POST body size and execution time on the phone.
+- On a synthetic-only test phone compare the final combined records with the input count. Include a quoted text containing JSON-looking fragments, a blank date, an unread item and a textless attachment. Verify the record dictionary contains a nested properties object and both Replace Text actions have an empty replacement. The desktop tests cover the generated action graph and serialized fixtures. Measure actual upload bytes and run time on the phone.
 
 The repository tests verify the action graph, date predicate, placeholder questions, JSON field names and links. The CLI can verify file syntax and sharing signatures on macOS. Device behavior remains an explicit acceptance step.
 
