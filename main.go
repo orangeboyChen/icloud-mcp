@@ -25,7 +25,10 @@ func main() {
 }
 
 func serve(ctx context.Context) error {
-	const address = ":8080"
+	address := os.Getenv("LISTEN_ADDR")
+	if address == "" {
+		address = ":8080"
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	handler, closeDB, err := messages.Open(ctx, messages.Environment())
