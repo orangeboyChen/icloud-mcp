@@ -94,7 +94,7 @@ func normalize(f Fields) (Message, error) {
 		return Message{}, errInvalid
 	}
 	if len(f.Body) > 128<<10 || len(f.Sender) > 1024 || len(f.ConversationID) > 1024 || len(f.SourceID) > 512 ||
-		strings.ContainsAny(f.Body+f.Sender+f.ConversationID+f.SourceID, "\x00") || (f.Body == "" && f.SourceID == "") {
+		strings.ContainsAny(f.Body+f.Sender+f.ConversationID+f.SourceID, "\x00") {
 		return Message{}, errInvalid
 	}
 	var identity []byte
@@ -108,7 +108,7 @@ func normalize(f Fields) (Message, error) {
 	if f.SourceID != "" {
 		identity = []byte("source:" + f.SourceID)
 	} else {
-		if f.Date == nil {
+		if f.Date == nil || f.Body == "" {
 			return Message{}, errInvalid
 		}
 		identity, _ = json.Marshal(f)
@@ -165,7 +165,15 @@ func parseBatch(raw []byte, w window) ([]Message, error) {
 	var b batch
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Window != w.Token || (b.Records == nil) == (b.Messages == nil) {
+	if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Window != w.Token {
+		return nil, errInvalid
+	}
+	// Shortcuts may omit an empty Combined Text variable. Only an explicit zero
+	// count on an authenticated scan can acknowledge that empty result.
+	if w.Token != "" && b.Count == "0" && b.Records == nil && b.Messages == nil {
+		b.Messages = []Fields{}
+	}
+	if (b.Records == nil) == (b.Messages == nil) {
 		return nil, errInvalid
 	}
 	if b.Records != nil {
@@ -192,12 +200,19 @@ func parseBatch(raw []byte, w window) ([]Message, error) {
 	}
 	result := make([]Message, 0, len(b.Messages))
 	for _, f := range b.Messages {
+		if w.Token != "" {
+			if f.Date == nil || f.Date.Before(w.From) || f.Date.After(w.Until) {
+				return nil, errInvalid
+			}
+			// An older Shortcut counted attachment-only rows on the wire. They
+			// carry no stable identity, so omit them after checking the window.
+			if f.Body == "" && f.SourceID == "" {
+				continue
+			}
+		}
 		row, err := normalize(f)
 		if err != nil {
 			return nil, err
-		}
-		if w.Token != "" && (row.Date == nil || row.Date.Before(w.From) || row.Date.After(w.Until)) {
-			return nil, errInvalid
 		}
 		result = append(result, row)
 	}

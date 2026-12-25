@@ -206,6 +206,76 @@ var _ = Describe("PostgreSQL import", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(unchanged).To(Equal(next))
 	})
+	It("counts only exported text and advances across attachment-only windows", func(ctx SpecContext) {
+		base := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Hour)
+		scan := func(at time.Time) window {
+			w, err := s.window(ctx, at)
+			Expect(err).NotTo(HaveOccurred())
+			return w
+		}
+		submit := func(w window, records []Fields, count string) receipt {
+			chunks := []string{}
+			for _, record := range records {
+				chunks = append(chunks, encode(record))
+			}
+			raw := encode(batch{Window: w.Token, Records: new(strings.Join(chunks, "\n")), Count: count})
+			response := send(h, "POST", ingestPath, ingestKey, raw)
+			Expect(response.Code).To(Equal(200))
+			var ack receipt
+			Expect(json.Unmarshal(response.Body.Bytes(), &ack)).To(Succeed())
+			return ack
+		}
+		w := scan(base)
+		first := Fields{Date: new(base.Add(-time.Minute)), Body: "synthetic SMS before attachment"}
+		media := Fields{Date: new(base.Add(-30 * time.Second)), Sender: "synthetic"}
+		second := Fields{Date: &base, Body: "synthetic iMessage after attachment"}
+		// A filtered upload containing two dictionaries must report two.
+		text := []Fields{first, second}
+		wrong := encode(batch{Window: w.Token, Count: "3", Records: new(encode(first) + "\n" + encode(second))})
+		Expect(send(h, "POST", ingestPath, ingestKey, wrong).Code).To(Equal(400))
+		Expect(scan(base)).To(Equal(w))
+		res := submit(w, text, "2")
+		Expect(res.Received).To(Equal(2))
+		Expect(res.Inserted).To(Equal(2))
+		// Legacy clients count every serialized item, including attachments. Validate all dates and
+		// ignore only the row with neither a body nor a persistent identifier.
+		overlap := scan(base.Add(30 * time.Minute))
+		after := Fields{Date: &overlap.Until, Body: "later synthetic text"}
+		mixed := []Fields{first, media, second, after}
+		for i := 0; i < 2; i++ {
+			upload := submit(overlap, mixed, "4")
+			Expect(upload.Received).To(Equal(3))
+			Expect(upload.Inserted).To(Equal(1))
+		}
+		next := scan(base.Add(time.Hour))
+		Expect(next.From).To(BeTemporally("==", overlap.Until.Add(-2*time.Hour)))
+		Expect(submit(next, mixed, "4").Inserted).To(BeZero())
+		only := scan(base.Add(90 * time.Minute))
+		Expect(submit(only, []Fields{media}, "1").Inserted).To(BeZero())
+		empty := scan(base.Add(2 * time.Hour))
+		Expect(empty.From).To(BeTemporally("==", only.Until.Add(-2*time.Hour)))
+		Expect(submit(empty, nil, "0").Received).To(BeZero())
+		gap := scan(base.Add(150 * time.Minute))
+		Expect(gap.From).To(BeTemporally("==", empty.Until.Add(-2*time.Hour)))
+		for _, item := range []Fields{{}, {Date: new(gap.Until.Add(time.Hour))}} {
+			invalid := encode(batch{Window: gap.Token, Messages: []Fields{item}})
+			Expect(send(h, "POST", ingestPath, ingestKey, invalid).Code).To(Equal(400))
+		}
+		Expect(scan(base.Add(150 * time.Minute))).To(Equal(gap))
+		Expect(send(h, "POST", ingestPath, ingestKey, encode(batch{Window: gap.Token, Count: "0"})).Code).To(Equal(200))
+		Expect(scan(base.Add(180 * time.Minute)).From).To(BeTemporally("==", gap.Until.Add(-2*time.Hour)))
+		page, err := s.List(ctx, Filter{Limit: 10})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(page.Messages).To(HaveLen(3))
+		Expect(page.Messages[2].Body).To(Equal(first.Body))
+		Expect(page.Messages[1].Body).To(Equal(second.Body))
+		Expect(page.Messages[0].Body).To(Equal(after.Body))
+		// A stable source can identify an attachment even without text.
+		archive := encode(batch{Messages: []Fields{{SourceID: "synthetic-attachment"}}})
+		ack, err := s.save(ctx, []byte(archive), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ack.Inserted).To(Equal(1))
+	})
 	It("handles overlapping imports, Unicode, exact replay and concurrent requests", func(ctx SpecContext) {
 		before := time.Now().UTC().Truncate(time.Second)
 		a := Fields{Date: &before, ConversationID: "thread-a", Sender: "sender-a", Body: "Synthetic \"%_\\\n🍊", Service: "SMS", Direction: "incoming"}

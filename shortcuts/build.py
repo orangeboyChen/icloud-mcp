@@ -89,7 +89,6 @@ def build():
                     "WFActionParameterFilterTemplates": [date_filter]}},
                 WFContentItemLimitEnabled=False, WFContentItemSortProperty="date",
                 WFContentItemSortOrder="Oldest First")
-    count = action("count", Input=attachment(output(found, "Messages")), WFCountType="Items")
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
     loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
                   WFInput=attachment(output(found, "Messages")))
@@ -103,16 +102,26 @@ def build():
                                        "CoercionItemClass": "WFStringContentItem"})
         return text(ref)
 
+    has_body = str(uuid.uuid5(NAMESPACE, "text-only")).upper()
+    body = action("gettext", WFTextActionText=as_text("body"))
+    action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=0, WFCondition=100,
+           WFInput={"Type": "Variable", "Variable": attachment(output(body, "Text"))})
     date = action("format.date", WFDate=attachment(item("date")), WFDateFormatStyle="Custom",
                   WFDateFormat="yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX", WFDateFormatLocale="en_US_POSIX")
     record = action("dictionary", WFItems=dictionary({
         "date": text(output(date, "Formatted Date")),
-        "body": as_text("body"),
+        "body": text(output(body, "Text")),
         "sender": as_text("author"),
         "conversation_id": as_text("conversation", "conversationGUID"),
     }))
     action("gettext", WFTextActionText=text(output(record, "Dictionary")))
+    action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=1)
+    action("nothing")
+    action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=2)
     result = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
+    # Nothing in the otherwise branch contributes no Repeat Result. Both actions
+    # consume the same serialized dictionaries, including an empty result set.
+    count = action("count", Input=attachment(output(result, "Repeat Results")), WFCountType="Items")
     lines = action("text.combine", text=attachment(output(result, "Repeat Results")), WFTextSeparator="New Lines")
     action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
            WFHTTPBodyType="JSON", WFJSONValues=dictionary({

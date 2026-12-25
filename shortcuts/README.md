@@ -31,7 +31,7 @@ Apple [introduced Find Message and Find Conversation](https://support.apple.com/
 | Shortcut property | JSON | Interpretation |
 | --- | --- | --- |
 | Message → Date | `date` | Original message date formatted using `yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX`. Never substitute the scan time. |
-| Message → Body | `body` | Text. The service rejects an empty body without a stable source ID. |
+| Message → Body | `body` | An empty body is skipped by the template before formatting or counting. |
 | Message → Author as text | `sender` | The visible representation may be a contact label or empty. No guaranteed raw number. |
 | Conversation → Conversation GUID | `conversation_id` | Optional, can be empty. Unknown conversations are omitted from grouped results. |
 | Service, direction, persistent message GUID | omitted | Service and direction become `unknown`. The server derives a fallback ID. It does not infer SMS vs iMessage, sent vs received, or the sender from colors, phone numbers or display names. |
@@ -40,7 +40,7 @@ If your version lacks a property, remove the corresponding optional Dictionary r
 
 ## Wire format
 
-The Shortcut retrieves `GET /v1/messages/window` and converts its two RFC 3339 bounds to Date variables. It counts the unbounded Find results, maps each repeat item into a Dictionary and converts **each dictionary** to JSON text. Combine Text joins the results with newlines. Get Contents of URL sends JSON with **three text fields**. This keeps quotes, backslashes, emoji and embedded line breaks inside JSON strings. The server accepts adjacent or pretty-printed objects and validates the original item count. Do not interpolate a raw message into a hand-written JSON literal.
+The Shortcut retrieves `GET /v1/messages/window` and converts its two RFC 3339 bounds to Date variables. It checks Body inside Repeat Each. Items with text produce JSON dictionaries. The Otherwise branch emits Nothing. Count Items and Combine Text both consume Repeat Results. Combine Text joins the results with newlines. Get Contents of URL sends JSON with **three text fields**. This keeps quotes, backslashes, emoji and embedded line breaks inside JSON strings. The server accepts adjacent or pretty-printed objects and validates the original item count. Do not interpolate a raw message into a hand-written JSON literal.
 
 ```json
 {
@@ -50,14 +50,15 @@ The Shortcut retrieves `GET /v1/messages/window` and converts its two RFC 3339 b
 }
 ```
 
-Zero results require `count` equal to `"0"` and `records` equal to an empty string. Test that path before scheduling. The server also accepts the native [array example](example.json) for authenticated history imports. A count mismatch, missing date, missing text without a source ID, malformed object or oversized upload leaves the checkpoint unchanged. After a locked or partial search, a smaller result may still be valid JSON. The service can only check what the phone supplies. The overlap cannot recover messages absent from the phone for longer than the overlap.
+The template emits a zero count when every match has an empty body. Zero results normally use `count` equal to `"0"` and `records` equal to an empty string. The server also accepts a signed window with an explicit zero count when the empty Combined Text field is omitted. Test this path before scheduling. After checking the serialized count, the server skips legacy attachment-only entries without source IDs if their dates are in the signed window. A backfill can retain a textless item with a stable source ID. The server also accepts the native [array example](example.json) for authenticated history imports. A count mismatch, missing or out-of-window date, malformed object or oversized upload leaves the checkpoint unchanged. After a locked or partial search, a smaller result may still be valid JSON. The service can only check what the phone supplies. The overlap cannot recover messages absent from the phone for longer than the overlap.
 
 ## Device checklist
 
 The repository tests verify the action graph, date predicate, placeholder questions, JSON field names and links. The CLI can verify file syntax and sharing signatures on macOS. Device behavior remains an explicit acceptance step.
 
 - On a dedicated test iPhone, try a synthetic SMS and an iMessage. Inspect **Repeat Item** properties in Shortcuts, particularly author, date, conversation identifier, service and direction. Verify an unsaved sender, a sent message, an attachment-only item, a group and a message containing quotes or multiple lines.
-- Compare the received count with the Find result count. Check that the stored instant survives a time-zone change. In particular confirm that the format uses the repeat item's Date, including milliseconds and a UTC offset.
+- Compare the received count with the number of text dictionaries actually emitted. Check that the stored instant survives a time-zone change. In particular confirm that the format uses the repeat item's Date, including milliseconds and a UTC offset.
+- Put one attachment without a caption between two synthetic texts. Expect two JSON dictionaries with a count of two. Check a range with only attachments, a count of zero and a subsequent window that advances.
 - Exercise an empty range, a repeated range and a missed run. Confirm overlapping records keep the same ID. A failed upload must preserve the prior watermark. Recheck after a locked run and after reboot before trusting the schedule.
 - Check that no callbacks fire for the initial baseline. Subscribe, then receive a new synthetic message and run again. Verify the signed callback by ID. If the phone cannot supply conversation IDs or direction, keep the missing values explicit.
 

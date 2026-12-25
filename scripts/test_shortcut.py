@@ -81,3 +81,38 @@ class ShortcutTest(unittest.TestCase):
         record, = [p for name,p in by_name if name.endswith(".dictionary") and "WFItems" in p]
         self.assertEqual(keys(record["WFItems"]),{"date","body","sender","conversation_id"})
         self.assertEqual(set(keys(record["WFItems"])),set(json.loads((ROOT/"shortcuts/example.json").read_text())["messages"][0]))
+
+    def test_repeat_discards_textless_items_before_counting(self):
+        actions = [(x["WFWorkflowActionIdentifier"].rsplit(".",1)[-1],
+                    x["WFWorkflowActionParameters"]) for x in self.actions]
+        def params(suffix):
+            return [(i,a["WFWorkflowActionParameters"]) for i,a in enumerate(self.actions)
+                    if a["WFWorkflowActionIdentifier"].endswith("."+suffix)]
+
+        (start, loop), (end, results) = params("repeat.each")
+        (check, guard), (alternate, otherwise), (last, close) = params("conditional")
+        self.assertEqual([guard["WFControlFlowMode"],otherwise["WFControlFlowMode"],close["WFControlFlowMode"]],[0,1,2])
+        self.assertEqual(guard["GroupingIdentifier"],close["GroupingIdentifier"])
+        self.assertEqual(otherwise["GroupingIdentifier"],close["GroupingIdentifier"])
+        self.assertEqual(guard["WFCondition"],100)
+        self.assertTrue(start < check < alternate < last < end)
+        self.assertEqual(actions[alternate+1][0],"nothing")
+        self.assertEqual(alternate+2,last)
+        ref=guard["WFInput"]["Variable"]["Value"]
+        self.assertEqual(ref["OutputUUID"],actions[check-1][1]["UUID"])
+        body_action=actions[check-1][1]["WFTextActionText"]
+        body_ref,=body_action["Value"]["attachmentsByRange"].values()
+        self.assertEqual(body_ref["OutputUUID"],loop["UUID"])
+        self.assertEqual(body_ref["Aggrandizements"][0]["PropertyName"],"body")
+        (record_index,_),=[pair for pair in params("dictionary") if "WFItems" in pair[1]]
+        self.assertTrue(check<record_index<alternate)
+        self.assertEqual(actions[alternate-1][0],"gettext")
+        (counter,count),=params("count")
+        (join,combine),=params("text.combine")
+        self.assertTrue(end < counter < join)
+        self.assertEqual(count["Input"]["Value"]["OutputUUID"],results["UUID"])
+        self.assertEqual(combine["text"]["Value"]["OutputUUID"],results["UUID"])
+        upload=params("downloadurl")[-1][1]["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
+        refs={v["WFKey"]["Value"]["string"]:next(iter(v["WFValue"]["Value"]["attachmentsByRange"].values()))["OutputUUID"] for v in upload}
+        self.assertEqual(refs["count"],count["UUID"])
+        self.assertEqual(refs["records"],combine["UUID"])
