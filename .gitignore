@@ -1,0 +1,8 @@
+.env*
+!.env.example
+coverage.out
+/icloud-mcp
+__pycache__/
+*.unsigned.shortcut
+*.local.shortcut
+.DS_Store

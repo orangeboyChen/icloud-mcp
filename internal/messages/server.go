@@ -1,0 +1,111 @@
+package messages
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
+)
+
+type Config struct {
+	DSN, IngestKey, ReadKey string
+	Events                  bool
+	Host, CIDRs             string
+}
+
+func Environment() Config {
+	return Config{DSN: os.Getenv("DATABASE_URL"), IngestKey: os.Getenv("INGEST_API_KEY"), ReadKey: os.Getenv("MCP_API_KEY"),
+		Events: os.Getenv("MCP_EVENTS_ENABLED") == "true", Host: os.Getenv("MCP_EVENTS_CALLBACK_HOST"), CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS")}
+}
+
+func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
+	if c.DSN == "" || len(c.ReadKey) < 24 || len(c.IngestKey) < 24 || c.ReadKey == c.IngestKey || strings.ContainsAny(c.ReadKey+c.IngestKey, " \t\r\n") {
+		return nil, nil, errors.New("set DATABASE_URL and distinct INGEST_API_KEY and MCP_API_KEY (at least 24 characters each)")
+	}
+	allowed, err := parseCallbackCIDRs(c.CIDRs)
+	if err != nil || c.Host != "" && !validCallbackHost(c.Host) {
+		return nil, nil, errors.New("invalid callback configuration")
+	}
+	db, err := gorm.Open(postgres.Open(c.DSN), &gorm.Config{Logger: logger.Discard, DisableAutomaticPing: true})
+	if err != nil {
+		return nil, nil, errors.New("database configuration failed")
+	}
+	pool, _ := db.DB()
+	pool.SetMaxOpenConns(10)
+	pool.SetMaxIdleConns(3)
+	if err = migrate(ctx, db); err != nil {
+		pool.Close()
+		return nil, nil, errors.New("database initialization failed")
+	}
+	s := &store{db: db, key: c.IngestKey}
+	if c.Events {
+		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey)), host: c.Host}
+		go s.events.run(ctx)
+	}
+	return s.handler(c.ReadKey), func() { pool.Close() }, nil
+}
+
+func migrate(ctx context.Context, db *gorm.DB) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Serialize startup migrations across concurrent pods.
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(472380121)").Error; err != nil {
+			return err
+		}
+		if err := tx.AutoMigrate(&Message{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}); err != nil {
+			return err
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&checkpoint{ID: 1}).Error
+	})
+}
+
+func respond(w http.ResponseWriter, data any, err error) {
+	if err != nil {
+		http.Error(w, "storage unavailable", 503)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(data)
+}
+
+func protect(key string, handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "browser origin rejected", 403)
+			return
+		}
+		headers := r.Header.Values("Authorization")
+		if len(headers) != 1 || subtle.ConstantTimeCompare([]byte(headers[0]), []byte("Bearer "+key)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		r.Header.Del("Authorization")
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func (s *store) handler(readKey string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	mux.Handle("GET /v1/messages/window", protect(s.key, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		window, err := s.window(r.Context(), time.Now())
+		respond(w, window, err)
+	})))
+	mux.Handle("POST /v1/messages/ingest", protect(s.key, http.HandlerFunc(s.ingest)))
+	mcp := toolsHandler(s)
+	if s.events != nil {
+		mcp = s.events.wrap(mcp)
+	}
+	mux.Handle("/mcp", protect(readKey, mcp))
+	return mux
+}
