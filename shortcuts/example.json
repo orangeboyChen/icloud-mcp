@@ -1,0 +1,10 @@
+{
+  "messages": [
+    {
+      "body": "Synthetic message with a quote \" and a newline\n🍊",
+      "date": "2026-01-01T12:00:01.125+08:00",
+      "sender": "Example sender",
+      "conversation_id": "synthetic-thread"
+    }
+  ]
+}
