@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -116,22 +117,81 @@ func bounded(value any, depth int) bool {
 	return true
 }
 
-// Treat the projection as untrusted text. Never open a link or use a message link
-// as a conversation ID. Only the Messages open action can supply a group key.
-func groupKey(raw string) string {
+// Only parse Messages open links. Preserve literal plus signs in handles.
+func messagesQuery(raw string) url.Values {
+	if raw == "" {
+		return nil
+	}
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "sms" || u.Host != "open" || u.User != nil || u.Path != "" {
-		return ""
+	if err != nil || u.Scheme != "sms" || u.Host != "open" || u.User != nil || u.Path != "" || u.Fragment != "" {
+		return nil
 	}
 	values, err := url.ParseQuery(strings.ReplaceAll(u.RawQuery, "+", "%2B"))
-	if err != nil || len(values["groupid"]) != 1 {
-		return ""
+	if err != nil {
+		return nil
 	}
+	return values
+}
+
+var messageGUIDPattern = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
+
+// Only use entity projections. A URL in a message's body is untrusted content.
+func projectedGUID(props map[string]any) string {
+	for _, key := range []string{"messageURL", "conversationURL"} {
+		raw, _ := props[key].(string)
+		ids := messagesQuery(raw)["message-guid"]
+		if len(ids) == 1 && messageGUIDPattern.MatchString(ids[0]) {
+			return strings.ToUpper(ids[0])
+		}
+	}
+	return ""
+}
+
+// The second key reproduces the prior groupid-only projection during migration.
+func urlConversationKey(raw string) (current, prior string) {
+	values := messagesQuery(raw)
+	if len(values["groupid"]) > 1 {
+		return "", ""
+	}
+	addresses := append(values["address"], values["addresses"]...)
 	id := strings.TrimSpace(values.Get("groupid"))
-	if id == "" {
+	if id != "" {
+		prior = "group_" + digest([]byte(id))
+		direct := directKey(id)
+		if direct == "" {
+			return prior, prior
+		}
+		if len(addresses) > 1 || len(addresses) == 1 && directKey(addresses[0]) != direct {
+			return prior, prior
+		}
+		return direct, prior
+	}
+	if len(addresses) != 1 {
+		return "", ""
+	}
+	return directKey(addresses[0]), ""
+}
+
+// Do not guess a country code or combine phone and email identities from Contacts.
+func directKey(raw string) string {
+	handle := strings.TrimSpace(raw)
+	if strings.ContainsAny(handle, ",;\r\n") {
 		return ""
 	}
-	return "group_" + digest([]byte(id))
+	if strings.Contains(handle, "@") {
+		local, domain, _ := strings.Cut(handle, "@")
+		if local == "" || !strings.Contains(domain, ".") || strings.ContainsAny(handle, " \t") || strings.Contains(domain, "@") {
+			return ""
+		}
+		handle = local + "@" + strings.ToLower(domain)
+	} else {
+		handle = strings.NewReplacer(" ", "", "-", "", ".", "", "(", "", ")", "").Replace(handle)
+		digits := strings.TrimPrefix(handle, "+")
+		if digits == "" || strings.Trim(digits, "0123456789") != "" {
+			return ""
+		}
+	}
+	return "direct_" + digest([]byte(handle))
 }
 
 func conversationKey(props map[string]any) string {
@@ -140,7 +200,7 @@ func conversationKey(props map[string]any) string {
 		return guid
 	}
 	raw, _ := props["conversationURL"].(string)
-	if id := groupKey(raw); id != "" {
+	if id, _ := urlConversationKey(raw); id != "" {
 		return id
 	}
 	return participantKey(props, false)
@@ -207,6 +267,9 @@ func project(f *Fields) error {
 	}
 	if f.SourceID == "" {
 		f.SourceID, _ = f.Properties["GUID"].(string)
+		if strings.TrimSpace(f.SourceID) == "" {
+			f.SourceID = projectedGUID(f.Properties)
+		}
 	}
 	if f.Service == "" {
 		switch f.Properties["service"] {

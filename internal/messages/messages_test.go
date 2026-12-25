@@ -340,10 +340,110 @@ var _ = Describe("PostgreSQL import", func() {
 		Expect(conversationKey(props)).To(Equal(key))
 		props["conversationURL"] = "sms://open?groupid=chat987"
 		Expect(conversationKey(props)).NotTo(Equal(key))
-		Expect(groupKey("sms://open?groupid=+123")).To(Equal(groupKey("sms://open?groupid=%2B123")))
-		for _, bad := range []string{"", "https://example.invalid/?groupid=x", "sms://open?groupid=", "sms://open?groupid=x&groupid=y", "sms://open?groupid=%xx", "sms://open?addresses=fixture"} {
-			Expect(groupKey(bad)).To(BeEmpty())
+	})
+	It("upgrades old message-only projections without replaying a received event", func(ctx SpecContext) {
+		fields := Fields{Date: new(time.Now().UTC().Truncate(time.Microsecond)), Body: "synthetic", Sender: "fixture"}
+		prior, err := normalize(fields)
+		Expect(err).NotTo(HaveOccurred())
+		const guid = "00000000-0000-4000-8000-000000000041"
+		prior.Properties = map[string]any{"conversationURL": "sms://open?message-guid=" + guid}
+		Expect(s.db.Create(&prior).Error).To(Succeed())
+		Expect(s.db.Model(&checkpoint{ID: 1}).Update("grouping_version", 1).Error).To(Succeed())
+		Expect(migrate(ctx, s.db)).To(Succeed())
+		stored, err := s.Get(ctx, prior.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stored.SourceID).To(Equal(guid))
+		Expect(stored.ConversationID).To(BeEmpty())
+		fields.Properties = map[string]any{"messageURL": "sms://open?message-guid=" + guid}
+		replay, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{fields}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(replay.Inserted).To(BeZero())
+	})
+	It("uses message links strictly for source identity across direct and group imports", func(ctx SpecContext) {
+		const first = "00000000-0000-4000-8000-00000000000A"
+		const second = "00000000-0000-4000-8000-00000000000B"
+		const prefix = "sms://open?message-guid="
+		props := map[string]any{"GUID": "", "messageURL": prefix + strings.ToLower(first), "conversationURL": "sms://open?address=101"}
+		row, err := normalize(Fields{Properties: props})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(row.SourceID).To(Equal(first))
+		Expect(row.ConversationID).To(HavePrefix("direct_"))
+		props["messageURL"] = prefix + second
+		next, err := normalize(Fields{Properties: props})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.ConversationID).To(Equal(row.ConversationID))
+		Expect(next.ID).NotTo(Equal(row.ID))
+		props["GUID"] = "native"
+		explicit, err := normalize(Fields{SourceID: "explicit", ConversationID: "chosen", Properties: props})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(explicit.SourceID).To(Equal("explicit"))
+		Expect(explicit.ConversationID).To(Equal("chosen"))
+		native, err := normalize(Fields{Properties: props})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(native.SourceID).To(Equal("native"))
+		Expect(conversationKey(map[string]any{"conversationURL": prefix + first})).To(BeEmpty())
+		Expect(projectedGUID(map[string]any{"conversationURL": prefix + first})).To(Equal(first))
+		for _, bad := range []string{prefix + "bad", prefix + first + "&message-guid=" + second, "https://example.invalid/?message-guid=" + first, prefix + first + "#fragment", "sms://open?groupid=" + first} {
+			Expect(projectedGUID(map[string]any{"messageURL": bad})).To(BeEmpty())
 		}
+		_, err = normalize(Fields{Body: prefix + first, Properties: map[string]any{"links": []any{map[string]any{"url": prefix + first}}}})
+		Expect(err).To(MatchError(errIdentity))
+		f := Fields{Properties: map[string]any{"messageURL": prefix + first, "conversationURL": "sms://open?groupid=chat123"}}
+		saved, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{f}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(saved.Inserted).To(Equal(1))
+		f.Body = "synthetic variation"
+		f.Properties["messageURL"] = prefix + strings.ToLower(first)
+		retry, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{f}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retry.Inserted).To(BeZero())
+	})
+	It("recognizes a single SMS or iMessage handle without selecting a group member", func() {
+		key := func(raw string) string { current, _ := urlConversationKey(raw); return current }
+		direct := key("sms://open?address=+12025550101")
+		Expect(direct).To(HavePrefix("direct_"))
+		Expect(direct).NotTo(ContainSubstring("12025550101"))
+		Expect(key("sms://open?addresses=%2B1(202)555-0101")).To(Equal(direct))
+		Expect(key("sms://open?groupid=+12025550101")).To(Equal(direct))
+		Expect(key("sms://open?address=12025550101")).NotTo(Equal(direct))
+		mail := key("sms://open?addresses=fixture%2Btag%40example.invalid")
+		Expect(mail).To(HavePrefix("direct_"))
+		Expect(key("sms://open?groupid=fixture+tag@EXAMPLE.INVALID")).To(Equal(mail))
+		Expect(key("sms://open?address=fixture@example.invalid")).NotTo(Equal(mail))
+		Expect(key("sms://open?groupid=101&addresses=101,202")).To(HavePrefix("group_"))
+		Expect(key("sms://open?addresses=101,202&groupid=chat123")).To(HavePrefix("group_"))
+		for _, bad := range []string{"", "https://example.invalid/?groupid=x", "sms://open?groupid=", "sms://open?groupid=x&groupid=y", "sms://open?groupid=%xx", "sms://open?addresses=fixture", "sms://open?addresses=101%2C202", "sms://open?address=101&addresses=202", "sms://open?address=101&address=202", "sms://open?addresses=a@b@c.example", "sms://open?address=+", "sms://open?addresses=101%3B202"} {
+			Expect(key(bad)).To(BeEmpty())
+		}
+		for _, service := range []string{"SMS", "iMessage"} {
+			props := map[string]any{"conversationURL": "sms://open?address=+12025550101", "service": service}
+			incoming, err := normalize(Fields{SourceID: "incoming", Direction: "incoming", Properties: props})
+			Expect(err).NotTo(HaveOccurred())
+			outgoing, err := normalize(Fields{SourceID: "outgoing", Direction: "outgoing", Properties: props})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(incoming.ConversationID).To(Equal(direct))
+			Expect(outgoing.ConversationID).To(Equal(direct))
+			Expect(outgoing.Service).To(Equal(service))
+		}
+	})
+	It("preserves message IDs and duplicate detection when upgrading single-handle URL keys", func(ctx SpecContext) {
+		raw := "sms://open?groupid=%2B12025550101"
+		key, prior := urlConversationKey(raw)
+		Expect(prior).To(HavePrefix("group_"))
+		f := Fields{ConversationID: prior, Properties: map[string]any{"conversationURL": raw}, Body: "fixture", Date: new(time.Now().UTC().Truncate(time.Microsecond))}
+		old, err := normalize(f)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.db.Create(&old).Error).To(Succeed())
+		Expect(s.db.Model(&checkpoint{ID: 1}).Update("grouping_version", 1).Error).To(Succeed())
+		Expect(migrate(ctx, s.db)).To(Succeed())
+		stored, err := s.Get(ctx, old.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stored.ConversationID).To(Equal(key))
+		f.ConversationID = ""
+		f.Properties["conversationURL"] = "sms://open?address=+12025550101"
+		ack, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{f}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ack.Inserted).To(BeZero())
 	})
 	It("upgrades old grouping keys without changing an exposed message ID or replaying an insert", func(ctx SpecContext) {
 		props := map[string]any{"conversation": map[string]any{"conversationName": "first"}, "recipients": []any{map[string]any{"phones": "101\n202"}}}
