@@ -15,7 +15,7 @@ export MCP_API_KEY="$(openssl rand -hex 32)"
 go run .
 ```
 
-The service listens on `:8080`. Use TLS before connecting a phone. Expose only the two ingest paths to the phone and restrict `/mcp` to trusted clients. Each route uses a single `Authorization: Bearer <key>` header. Use distinct random keys of at least 24 characters. The MCP key is a full read credential. Browser Origin headers are rejected. Disable proxy body, query and authorization logging. Protect the PostgreSQL volume and backups, including subscription signing secrets.
+The service listens on `:8080` by default. Set `LISTEN_ADDR` to an alternative HTTP bind address, such as `:8081`, if another process shares the same network namespace. Use TLS before connecting a phone. Expose only the two ingest paths to the phone and restrict `/mcp` to trusted clients. Each route uses a single `Authorization: Bearer <key>` header. Use distinct random keys of at least 24 characters. The MCP key is a full read credential. Browser Origin headers are rejected. Disable proxy body, query and authorization logging. Protect the PostgreSQL volume and backups, including subscription signing secrets.
 
 Run this synthetic backfill in another terminal with the same environment variables:
 
