@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +84,7 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(keys(tail["WFJSONValues"]),keys(post["WFJSONValues"]))
         self.assertEqual(keys(empty["WFJSONValues"]),{"count","records","window"})
         *_, record = [p for name,p in by_name if name.endswith(".dictionary") and "WFItems" in p]
-        self.assertEqual(keys(record["WFItems"]), {"date", "body", "properties"})
+        self.assertEqual(keys(record["WFItems"]), {"date", "body", "sender", "properties"})
 
     def test_rules(self):
         def accepted(handle, label="plain text", listed="OFF", **extra):
@@ -125,12 +126,12 @@ class ShortcutTest(unittest.TestCase):
         posts = simulate(self.actions, rows, "OFF", reports)
         self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nChat ID: 1\nOutside number format: 1\n"
                                    "Multiple recipients: 1\nNot on allowed list: 1\n"
-                                   "Missing or conflicting metadata: 1\nAccepted: 1"])
+                                   "Missing or conflicting metadata: 1\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
         simulate(self.actions, [], "OFF", reports)
-        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0", "1"] + ["0"] * 6)
+        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0", "1"] + ["0"] * 9)
 
     def test_capped_search(self):
         rows = []
@@ -151,6 +152,80 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(simulate(self.actions, [rows[0]] * 500, "OFF", reports), [])
         self.assertIn("Incomplete", reports[0])
 
+    def test_seven_day_bootstrap_and_incremental_windows(self):
+        rows = [dict(fixture("78901", str(i)), date=date) for i, date in enumerate((
+            "2025-10-01T00:00:00Z", "2025-12-25T12:29:59Z", "2025-12-25T12:30:00Z",
+            "2026-01-01T12:30:00Z", "2026-01-01T12:30:01Z"))]
+        until = rows[3]["date"]
+        for start, first in (("1970-01-01T00:00:00Z", 2), (rows[0]["date"], 0), (until, 3)):
+            queries = []
+            posts = simulate(self.actions, rows, "OFF", start=start, until=until, searches=queries)
+            self.assertEqual(queries, [(rows[first]["date"], until)])
+            self.assertEqual([json.loads(line)["body"] for line in posts[0]["records"].splitlines()],
+                             [str(n) for n in range(first, 4)])
+            self.assertEqual(posts[0]["window"], "fixture")
+
+    def test_dense_consecutive_seconds(self):
+        rows = [dict(fixture("78901", str(i)), date=f"2026-01-01T00:00:0{i//300}Z") for i in range(600)]
+        posts = simulate(self.actions, rows, "OFF")
+        self.assertEqual(len(posts), 150)
+        bodies = [json.loads(line)["body"] for post in posts for line in post["records"].splitlines()]
+        self.assertEqual(bodies, [str(i) for i in range(600)])
+
+    def test_locale_and_filtered_cursor(self):
+        # Four records parse before the server checks the two page bounds.
+        rows = [fixture("78901", str(i)) for i in range(1002)]
+        for i, row in enumerate(rows):
+            row["date"] = f"2026-01-01T00:{i//60:02}:{i%60:02}Z"
+        reports = []
+        posts = simulate(self.actions, rows, "OFF", reports, grouping="\u202f")
+        self.assertEqual(len(posts), 251)
+        self.assertEqual(receipt([dict(posts[0], total="1,002")]), "invalid batch: page_bounds")
+        self.assertEqual(receipt([dict(posts[0], end="1")]), "invalid batch: page_bounds")
+        self.assertEqual(receipt([posts[-1]]), "invalid batch: page_sequence")
+        for i, page in enumerate(posts):
+            self.assertEqual((page["count"], page["end"], page["total"]),
+                             ("2" if i == 250 else "4", str(min((i+1)*4, 1002)), "1002"))
+        self.assertIn("count=2 end=1002 total=1002", reports[0])
+        self.assertIn("Receipt: committed", reports[0])
+
+    def test_native_digits_and_malformed_numbers(self):
+        rows = [fixture("78901", str(i)) for i in range(11)]
+        posts = simulate(self.actions, rows, "OFF", digits="٠١٢٣٤٥٦٧٨٩")
+        self.assertEqual([page["end"] for page in posts], ["4", "8", "11"])
+        reports = []
+        self.assertEqual(simulate(self.actions, rows, "OFF", reports, digits="abcdefghij"), [])
+        self.assertIn("invalid number", reports[0])
+
+    def test_rejected_receipt_stops_posts(self):
+        rows = [fixture("78901", "private fixture") for _ in range(14)]
+        for bad in ({"parsed": 4, "inserted": 0, "pending": True, "error": 1},
+                    "invalid batch: page_bounds", "invalid batch: page_sequence", "private fixture",
+                    {}, {"parsed": 4, "inserted": 1}, {"parsed": 3, "inserted": 0, "pending": True}):
+            reports = []
+            posts = simulate(self.actions, rows, "OFF", reports,
+                             reply=lambda sent: receipt(sent) if len(sent) == 1 else bad)
+            self.assertEqual(len(posts), 2)
+            self.assertIn("count=4 end=8 total=14", reports[0])
+            self.assertIn("rejected", reports[0])
+            self.assertNotIn("private fixture", reports[0])
+
+    def test_legacy_identity_projections(self):
+        guid = "SMS;-;78901"
+        row = fixture("78901", "fixture", guid=guid, service="SMS")
+        row["author"]["text"] = "78901"
+        def record():
+            return json.loads(simulate(self.actions, [row], "OFF")[0]["records"])
+        result = record()
+        self.assertEqual(result["sender"], "78901")
+        self.assertEqual(result["properties"]["conversation"]["conversationGUID"], guid)
+        self.assertEqual(result["properties"]["service"], "SMS")
+        row["author"]["text"] = "Private label"
+        self.assertEqual(record()["sender"], "")
+        row["author"]["person"]["Phone Numbers"] = ""
+        row["author"]["text"] = "78901"
+        self.assertEqual(record()["sender"], "")
+
     def test_filtered_pages(self):
         for n in (0, 1, 3, 4, 5, 8, 9):
             bodies = [f"plain {i}" for i in range(n)]
@@ -169,6 +244,7 @@ class ShortcutTest(unittest.TestCase):
                                  (str(len(records)), str(min(n, i*4+4)), str(n)))
                 for row in records:
                     self.assertEqual(row["properties"], {"conversationURL": "sms://open?groupid=78901",
+                                                         "conversation": {"conversationGUID": ""}, "service": "",
                                                          "GUID": "", "messageURL": ""})
 
 
@@ -180,7 +256,29 @@ def fixture(handle, body, *, phone=None, display=None, recipients=None, name="",
                              "conversationName": name, "displayName": handle if display is None else display}}
 
 
-def simulate(actions, messages, listed, reports=None):
+def receipt(posts):
+    """Synthetic sink mirroring count, bounds, sequence and cumulative final parsing."""
+    page = posts[-1]
+    size = len([row for row in page["records"].splitlines() if row])
+    if page["count"] != str(size):
+        return "invalid batch: count_mismatch"
+    if "end" not in page and "total" not in page:
+        return {"parsed": size, "inserted": size}
+    if not all(re.fullmatch("[0-9]+", page[k]) for k in ("end", "total")):
+        return "invalid batch: page_bounds"
+    end, total = int(page["end"]), int(page["total"])
+    if not size or end < size or end > total:
+        return "invalid batch: page_bounds"
+    previous = posts[-2] if len(posts) > 1 else {"end": "0", "total": str(total)}
+    if int(previous["end"]) != end - size or int(previous["total"]) != total:
+        return "invalid batch: page_sequence"
+    if end < total:
+        return {"parsed": size, "inserted": 0, "pending": True}
+    return {"parsed": total, "inserted": total}
+
+
+def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00:00Z",
+             until="2026-01-02T00:00:00Z", reply=None, grouping="", searches=None, digits="0123456789"):
     """Exercise the emitted graph with synthetic projections and in-memory HTTP sinks."""
     outputs, variables, posts = {}, {}, []
     graph = [(a["WFWorkflowActionIdentifier"].split("actions.")[-1], a["WFWorkflowActionParameters"])
@@ -202,6 +300,10 @@ def simulate(actions, messages, listed, reports=None):
                 value = value.get(prop["PropertyName"], "") if value else ""
             elif prop.get("CoercionItemClass") == "WFURLContentItem":
                 value = value.get("url", "")
+            elif prop.get("CoercionItemClass") == "WFStringContentItem" and isinstance(value, dict):
+                value = value.get("text", "")
+            elif prop.get("WFDateFormatStyle") == "Custom" and value:
+                value = datetime.fromisoformat(value).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             elif "DictionaryKey" in prop:
                 value = value[prop["DictionaryKey"]]
         return value
@@ -221,6 +323,8 @@ def simulate(actions, messages, listed, reports=None):
                 value = json.dumps(value)
             if isinstance(value, list):
                 value = "\n".join(value)
+            if (grouping or digits != "0123456789") and ref.get("OutputName") == "Count":
+                value = f"{value:,}".replace(",", grouping).translate(str.maketrans("0123456789", digits))
             result = result.replace("\ufffc", str(value), 1)
         return result
 
@@ -252,9 +356,17 @@ def simulate(actions, messages, listed, reports=None):
                 predicate, = p["WFContentItemFilter"]["Value"]["WFActionParameterFilterTemplates"]
                 lower = render(predicate["Values"]["Date"])
                 upper = render(predicate["Values"]["AnotherDate"])
-                value = [row for row in messages if lower <= row.get("date", lower) <= upper][:500]
+                if searches is not None:
+                    searches.append((lower, upper))
+                lo, hi = map(datetime.fromisoformat, (lower, upper))
+                value = [row for row in messages if lo <= datetime.fromisoformat(row.get("date", lower)) <= hi][:500]
             elif kind == "getitemfromlist":
                 value = render(p["WFInput"])[p["WFItemIndex"] - 1]
+            elif kind == "adjustdate":
+                date_input = datetime.fromisoformat(render(p["WFDate"]))
+                duration = p["WFDuration"]["Value"]
+                assert p["WFAdjustDateAction"] == "Subtract"
+                value = (date_input - timedelta(**{duration["Unit"]: duration["Magnitude"]})).isoformat().replace("+00:00", "Z")
             elif kind == "date":
                 value = render(p["WFDateActionDate"])
             elif kind == "gettext":
@@ -264,10 +376,11 @@ def simulate(actions, messages, listed, reports=None):
             elif kind == "showresult":
                 reports.append(render(p["Text"]))
             elif kind == "text.match":
-                value = re.findall(p["WFMatchTextPattern"].replace(r"\z", r"\Z"), render(p["text"]))
+                pattern = p["WFMatchTextPattern"].replace(r"\z", r"\Z")
+                value = [m[0] for m in re.finditer(pattern, render(p["text"]))]
             elif kind == "text.replace":
                 replacement = re.sub(r"\$(\d)", r"\\g<\1>", p["WFReplaceTextReplace"])
-                value = re.sub(p["WFReplaceTextFind"], replacement, render(p["WFInput"]))
+                value = re.sub(p["WFReplaceTextFind"].replace(r"\z", r"\Z"), replacement, render(p["WFInput"]))
             elif kind == "count":
                 value = len(render(p["Input"]))
             elif kind == "setvariable":
@@ -280,9 +393,12 @@ def simulate(actions, messages, listed, reports=None):
                 value = "\n".join(render(p["text"]))
             elif kind == "downloadurl":
                 if p["WFHTTPMethod"] == "POST":
-                    posts.append(render(p["WFJSONValues"]))
+                    post = render(p["WFJSONValues"])
+                    posts.append(post)
+                    value = reply(posts) if reply else receipt(posts)
+
                 else:
-                    value = {"window": "fixture", "from": "1970-01-01T00:00:00Z", "until": "2099-01-01T00:00:00Z"}
+                    value = {"window": "fixture", "from": start, "until": until}
             elif kind == "detect.dictionary":
                 value = render(p["WFInput"])
             elif kind not in ("comment", "nothing", "date"):

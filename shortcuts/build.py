@@ -148,10 +148,37 @@ def build():
     def count_items(ref):
         return output(action("count", Input=attachment(ref), WFCountType="Items"), "Count")
 
+    # Snapshot counters as wire strings before URL actions. Shortcuts can
+    # render grouping separators when interpolating Count into a Text token.
+    def decimal(ref):
+        # Only transform Count outputs, never timestamps, records or the window.
+        # Transliterate decimal digit sets before stripping numeric separators.
+        value = text(ref)
+        for digit in range(10):
+            glyphs = "".join(chr(zero + digit) for zero in (0x660, 0x6F0, 0x966, 0x9E6, 0xE50, 0xFF10))
+            step = action("text.replace", WFInput=value, WFReplaceTextFind="[" + glyphs + "]",
+                          WFReplaceTextReplace=str(digit), WFReplaceTextRegularExpression=True,
+                          WFReplaceTextCaseSensitive=True)
+            value = text(output(step, "Updated Text"))
+        clean = action("text.replace", WFInput=value,
+                       WFReplaceTextFind=r"(?<=[0-9])[,.'’\u066c\s\u2009\u202f](?=[0-9]{2,3}(?:[^0-9]|$))",
+                       WFReplaceTextReplace="", WFReplaceTextRegularExpression=True,
+                       WFReplaceTextCaseSensitive=True)
+        return output(clean, "Updated Text")
+
     def iso(ref):
         return dict(ref, Aggrandizements=ref.get("Aggrandizements", []) + [{
             "Type": "WFDateFormatVariableAggrandizement",
             "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
+        }])
+
+    def split_date(ref):
+        # Use the same precision for split validation and boundary ownership.
+        # The exported message date remains the original ISO projection.
+        return dict(ref, Aggrandizements=ref.get("Aggrandizements", []) + [{
+            "Type": "WFDateFormatVariableAggrandizement",
+            "WFDateFormatStyle": "Custom", "WFDateFormat": "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
+            "WFDateFormatLocale": "en_US_POSIX",
         }])
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
@@ -164,7 +191,16 @@ def build():
     assign("Searching", output(one, "Text"))
     reset("Complete")
     reset("Boundary")
+    # Keep the original signed token. Only the epoch sentinel bootstraps
+    # from the last week. A real older checkpoint must retain the whole gap.
+    epoch = require_one("bootstrap", matches(text(read_window("from")), r"\A1970-01-01T00:00:00Z\z"))
+    week = action("adjustdate", WFDate=attachment(output(end, "Date")), WFAdjustDateAction="Subtract",
+                  WFDuration={"WFSerializationType": "WFQuantityFieldValue",
+                              "Value": {"Unit": "days", "Magnitude": 7}})
+    assign("Lower", output(week, "Adjusted Date"))
+    action("conditional", GroupingIdentifier=epoch, WFControlFlowMode=1)
     assign("Lower", output(start, "Date"))
+    close(epoch)
     assign("Upper", output(end, "Date"))
     scan = str(uuid.uuid5(NAMESPACE, "scan-ranges")).upper()
     scan_loop = action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
@@ -186,16 +222,26 @@ def build():
     saturated = condition("saturated", count_items(output(found, "Messages")), 2, WFNumberValue=499)
     middle = action("getitemfromlist", WFInput=attachment(output(found, "Messages")),
                     WFItemSpecifier="Item At Index", WFItemIndex=250)
-    pivot = iso(output(middle, "Item from List", field("date")))
+    pivot = split_date(output(middle, "Item from List", field("date")))
     pivot_text = action("gettext", WFTextActionText=text(pivot))
-    # Reject invalid or stationary pivots instead of retrying the same
-    # saturated second until iOS terminates the automation.
-    edges = text(output(pivot_text, "Text"), "\n", iso(variable("Lower")), "\n", iso(variable("Upper")))
-    progress = matches(edges, r"\A([0-9]{4}-[^\n]+)\n(?!\1\n)[^\n]+\n(?!\1\z)[^\n]+\z")
+    # 300 rows at each of two consecutive seconds can make the inclusive
+    # retry hit the lower edge. Split in the gap instead of dropping ties.
+    assign("Pivot", output(pivot_text, "Text"))
+    stationary = require_one("dense-start", matches(
+        text(output(pivot_text, "Text"), "\n", split_date(variable("Lower"))),
+        r"\A([0-9]{4}-[^\n]+)\n\1\z"))
+    half = action("text.replace", WFInput=text(output(pivot_text, "Text")),
+                  WFReplaceTextFind=r"(?<=:[0-9]{2})\.000(?=Z\z|[+-][0-9]{2}:[0-9]{2}\z)",
+                  WFReplaceTextReplace=".500", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+    assign("Pivot", output(half, "Updated Text"))
+    close(stationary)
+    earlier = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(variable("Pivot")))
+    edges = text(variable("Pivot"), "\n", split_date(output(earlier, "Date")), "\n",
+                 split_date(variable("Lower")), "\n", split_date(variable("Upper")))
+    progress = matches(edges, r"\A([0-9]{4}-[^\n]+)\n\1\n(?!\1\n)[^\n]+\n(?!\1\z)[^\n]+\z")
     split = require_one("valid-pivot", progress)
-    earlier = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(output(pivot_text, "Text")))
     assign("Upper", output(earlier, "Date"))
-    assign("Boundary", output(pivot_text, "Text"))
+    assign("Boundary", variable("Pivot"))
     action("conditional", GroupingIdentifier=split, WFControlFlowMode=1)
     reset("Searching")
     close(split)
@@ -216,10 +262,10 @@ def build():
     def plain(*names):
         return output(loop, "Repeat Item", *(field(name) for name in names), string)
 
-    # The right interval owns the whole split second, including ties.
+    # The right interval owns the exact split timestamp, including ties.
     # An empty boundary marks the final inclusive interval.
     message_date = iso(item("date"))
-    boundary = matches(text(message_date, "\n", variable("Boundary")), r"\A([^\n]+)\n\1\z")
+    boundary = matches(text(split_date(item("date")), "\n", variable("Boundary")), r"\A([^\n]+)\n\1\z")
     owned = condition("owned", count_items(boundary), 4, WFNumberValue=0)
     action("appendvariable", WFVariableName="Retrieved", WFInput=attachment(output(one, "Text")))
     # A chat... URL fails before looking at any participant or author.
@@ -245,23 +291,31 @@ def build():
                     coerce("WFContactContentItem"),
                     {"Type": "WFPropertyVariableAggrandizement", "PropertyName": "Phone Numbers"}, string)
     display = normalize(text(plain("conversation", "displayName")))
-    proof = text(output(normalized, "Text"), "\n", output(recipients, "Count"), "\n", display, "\n",
+    proof = text(output(normalized, "Text"), "\n", decimal(output(recipients, "Count")), "\n", display, "\n",
                  plain("conversation", "conversationName"), "\n", plain("conversation", "conversationGUID"),
                  "\n", plain("service"), "\n", normalize(text(phones)))
     allowed = require_one("authorized", matches(text(output(normalized, "Text"), "\n", listed), ALLOWED))
     verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
 
     body = action("gettext", WFTextActionText=text(plain("body")))
-    # Only these two restricted ID projections and the validated direct thread
-    # may reach the optional server metadata. Do not serialize a Message entity.
+    # Preserve only legacy identity projections independently confirmed by the
+    # service thread. Never serialize an arbitrary author label or contact.
+    service = matches(text(plain("service")), r"\A(?:sms|SMS)\z")
+    thread_guid = matches(text(plain("conversation", "conversationGUID"), "\n", number),
+                          r"\ASMS;-;([0-9]+)(?=\n\1\z)")
+    sender = matches(text(plain("author"), "\n", number, "\n", normalize(text(phones))),
+                     r"\A([0-9]+)(?=\n\1\n\1(?:\r?\n\1)*\z)")
     guid = matches(text(plain("GUID")), r"\A" + UUID + r"\z")
     message_url = matches(text(output(loop, "Repeat Item", coerce("WFURLContentItem"), string)),
                           r"\Asms://open\?message-guid=" + UUID + r"\z")
     record = action("dictionary", WFItems=dictionary({
         "date": text(message_date),
         "body": text(output(body, "Text")),
+        "sender": text(sender),
         "properties": dictionary({
             "conversationURL": text(output(normalized, "Text")),
+            "conversation": dictionary({"conversationGUID": text(thread_guid)}),
+            "service": text(service),
             "GUID": text(guid),
             "messageURL": text(message_url),
         }),
@@ -279,8 +333,7 @@ def build():
     action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
     final = condition("final-range", count_items(variable("Boundary")), 4, WFNumberValue=0)
-    marker = action("gettext", WFTextActionText=text("1"))
-    assign("Complete", output(marker, "Text"))
+    assign("Complete", output(one, "Text"))
     reset("Searching")
     action("conditional", GroupingIdentifier=final, WFControlFlowMode=1)
     assign("Lower", variable("Upper"))
@@ -294,47 +347,91 @@ def build():
 
     # A stalled split or exhausted scan must not send even an empty receipt.
     complete = condition("complete", count_items(variable("Complete")), 4, WFNumberValue=1)
-    # Count only the allowed dictionaries, then page this exact list in order.
     total = action("count", Input=attachment(selected), WFCountType="Items")
-    nonempty = condition("nonempty", output(total, "Count"), 2, WFNumberValue=0)
+    wire_total = decimal(output(total, "Count"))
+    zero_text = output(action("gettext", WFTextActionText=text("0")), "Text")
+    reset("Progress")
     reset("Page")
+    assign("Sending", output(one, "Text"))
+    assign("Receipt", output(action("gettext", WFTextActionText=text("unconfirmed")), "Text"))
+
+    def post(label, count, end_position, records, paged=True):
+        # All substitutions in this diagnostic come from local counters.
+        assign("Wire", output(action("gettext", WFTextActionText=text(
+            "count=", count, " end=", end_position, " total=", wire_total)), "Text"))
+        valid = require_one(label + "-decimal", matches(
+            text(count, "\n", end_position, "\n", wire_total),
+            r"\A[0-4]\n(?:0|[1-9][0-9]*)\n(?:0|[1-9][0-9]*)\z"))
+        fields = {"window": text(read_window("window")), "count": text(count), "records": records}
+        if paged:
+            fields.update({"end": text(end_position), "total": text(wire_total)})
+        request = action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
+                         WFHTTPBodyType="JSON", WFJSONValues=dictionary(fields))
+        # Shortcuts may expose an HTTP error as plain text. Accept only a
+        # positive receipt and never display the returned content.
+        response = output(request, "Contents of URL")
+        data = text(count, "\n", end_position, "\n", wire_total, "\n", response)
+        # Restrict receipts to numeric counters and the optional staging flag.
+        shape = (r'(?=\s*\{\s*(?:"[a-z_]+"\s*:\s*(?:[0-9]+|true)\s*,\s*)*'
+                 r'"[a-z_]+"\s*:\s*(?:[0-9]+|true)\s*\}\s*\z)(?![\s\S]*"error"\s*:)')
+        staged = (r'\A([1-4])\n([0-9]+)\n(?!\2\n)[0-9]+\n' + shape +
+                  r'(?=[\s\S]*"parsed"\s*:\s*\1\s*[,}])(?=[\s\S]*"inserted"\s*:\s*0\s*[,}])'
+                  r'[\s\S]*"pending"\s*:\s*(?:true|1)\s*[,}][\s\S]*\z')
+        committed = (r'\A[0-4]\n([0-9]+)\n\1\n' + shape + r'(?![\s\S]*"pending"\s*:)'
+                     r'(?=[\s\S]*"parsed"\s*:\s*\1\s*[,}])'
+                     r'[\s\S]*"inserted"\s*:\s*[0-9]+\s*[,}][\s\S]*\z')
+        pending = require_one(label + "-pending", matches(data, staged))
+        status = action("gettext", WFTextActionText=text("pending"))
+        assign("Receipt", output(status, "Text"))
+        action("conditional", GroupingIdentifier=pending, WFControlFlowMode=1)
+        saved = require_one(label + "-committed", matches(data, committed))
+        status = action("gettext", WFTextActionText=text("committed"))
+        assign("Receipt", output(status, "Text"))
+        action("conditional", GroupingIdentifier=saved, WFControlFlowMode=1)
+        reset("Sending")
+        error = matches(text(response), r"\Ainvalid batch: (?:page_bounds|page_sequence)\s*\z")
+        status = action("gettext", WFTextActionText=text("rejected or invalid receipt ", error))
+        assign("Receipt", output(status, "Text"))
+        close(saved)
+        close(pending)
+        action("conditional", GroupingIdentifier=valid, WFControlFlowMode=1)
+        reset("Sending")
+        status = action("gettext", WFTextActionText=text("invalid number format"))
+        assign("Receipt", output(status, "Text"))
+        close(valid)
+
+    # Count one marker per filtered record. This cursor survives page resets
+    # and never reads a Repeat Index from the search or dictionary loops.
+    nonempty = condition("nonempty", output(total, "Count"), 2, WFNumberValue=0)
     pages = str(uuid.uuid5(NAMESPACE, "notification-pages")).upper()
     accepted = action("repeat.each", GroupingIdentifier=pages, WFControlFlowMode=0,
                       WFInput=attachment(selected))
+    sending = require_one("sending", variable("Sending"))
+    action("appendvariable", WFVariableName="Progress", WFInput=attachment(output(one, "Text")))
     action("appendvariable", WFVariableName="Page", WFInput=attachment(output(accepted, "Repeat Item")))
-    page = {"Type": "Variable", "VariableName": "Page"}
-    size = action("count", Input=attachment(page), WFCountType="Items")
-
-    def send_page(count, position):
-        lines = action("text.combine", text=attachment(page), WFTextSeparator="New Lines")
-        action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
-               WFHTTPBodyType="JSON", WFJSONValues=dictionary({
-                   "window": text(read_window("window")), "count": text(output(count, "Count")),
-                   "records": text(output(lines, "Combined Text")),
-                   "end": text(position), "total": text(output(total, "Count")),
-               }))
-
-    # Bound the doubly escaped JSON even for large text fields. A missed page
-    # causes the next cumulative position check to fail on the server.
-    full = condition("full", output(size, "Count"), 4, WFNumberValue=4)
-    send_page(size, output(accepted, "Repeat Index"))
+    page = variable("Page")
+    size = count_items(page)
+    full = condition("full", size, 4, WFNumberValue=4)
+    lines = action("text.combine", text=attachment(page), WFTextSeparator="New Lines")
+    post("full", decimal(size), decimal(count_items(variable("Progress"))), text(output(lines, "Combined Text")))
     reset("Page")
     close(full)
+    close(sending)
     action("nothing")
     action("repeat.each", GroupingIdentifier=pages, WFControlFlowMode=2)
-    remaining = action("count", Input=attachment(page), WFCountType="Items")
-    tail = condition("tail", output(remaining, "Count"), 2, WFNumberValue=0)
-    send_page(remaining, output(total, "Count"))
+    healthy = require_one("healthy", variable("Sending"))
+    remaining = count_items(page)
+    tail = condition("tail", remaining, 2, WFNumberValue=0)
+    lines = action("text.combine", text=attachment(page), WFTextSeparator="New Lines")
+    post("tail", decimal(remaining), decimal(count_items(variable("Progress"))), text(output(lines, "Combined Text")))
     close(tail)
+    close(healthy)
     close(nonempty)
     zero = condition("empty", output(total, "Count"), 4, WFNumberValue=0)
-    action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
-           WFHTTPBodyType="JSON", WFJSONValues=dictionary({
-               "window": text(read_window("window")), "count": text("0"), "records": text(""),
-           }))
+    post("zero", zero_text, zero_text, text(""), paged=False)
     close(zero)
 
-    # Opt-in modal after the final POST. Only counts reach this display.
+    # Show only local counters and fixed statuses after the last attempt.
     debug = require_one("diagnostics", matches(text(output(diagnostics, "Text")), r"\AON\z"))
 
     def bucket_size(bucket):
@@ -347,7 +444,8 @@ def build():
                    "\nMultiple recipients: ", bucket_size("Multiple"),
                    "\nNot on allowed list: ", bucket_size("Unlisted"),
                    "\nMissing or conflicting metadata: ", bucket_size("Ambiguous"),
-                   "\nAccepted: ", output(total, "Count"))
+                   "\nAccepted: ", wire_total,
+                   "\nLast page: ", variable("Wire"), "\nReceipt: ", variable("Receipt"))
     action("showresult", Text=summary)
     close(debug)
     action("conditional", GroupingIdentifier=complete, WFControlFlowMode=1)
