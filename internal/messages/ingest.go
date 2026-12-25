@@ -20,15 +20,19 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// maxRows bounds each scan before storage or outbox fan-out.
 const maxRows = 2000
 
 var errInvalid = errors.New("invalid import")
 
 // One timeline per deployment. The Shortcut has no reliable per-device identifier.
+// Message stores the first accepted fields for a stable message ID. Overlap does not overwrite a row.
 type Message struct {
 	ID     string `gorm:"primaryKey" json:"id"`
 	Fields `gorm:"embedded"`
 }
+
+// Fields contains only values exported by the phone. Missing metadata stays missing.
 type Fields struct {
 	SourceID       string     `json:"source_id,omitempty"`
 	Date           *time.Time `gorm:"index:timeline,sort:desc" json:"date"`
@@ -39,17 +43,20 @@ type Fields struct {
 	Body           string     `json:"body"`
 }
 
+// checkpoint holds the greatest fully acknowledged live phone window for this timeline.
 type checkpoint struct {
 	ID      int `gorm:"primaryKey;autoIncrement:false"`
 	Through time.Time
 }
 
+// window is a short-lived, signed date range bound to the ingest key.
 type window struct {
 	From  time.Time `json:"from"`
 	Until time.Time `json:"until"`
 	Token string    `json:"window"`
 }
 
+// batch accepts a native historical array or the Shortcut JSON-lines envelope.
 type batch struct {
 	Window   string   `json:"window"`
 	Messages []Fields `json:"messages"`
@@ -57,6 +64,7 @@ type batch struct {
 	Count    string   `json:"count"`
 }
 
+// receipt binds an idempotency key to a payload digest and the original result counts.
 type receipt struct {
 	Key       string    `gorm:"primaryKey" json:"-"`
 	Digest    string    `json:"-"`
@@ -65,6 +73,7 @@ type receipt struct {
 	CreatedAt time.Time `json:"-"`
 }
 
+// store shares the message database and, when enabled, the transactional outbox.
 type store struct {
 	db     *gorm.DB
 	events *events
@@ -117,6 +126,7 @@ func normalize(f Fields) (Message, error) {
 }
 
 // An authenticated window prevents an arbitrary backfill from advancing a phone's watermark.
+// window overlaps the previous successful end by two hours and advances by at most one day.
 func (s *store) window(ctx context.Context, now time.Time) (window, error) {
 	var state checkpoint
 	if err := s.db.WithContext(ctx).Where("id = 1").Find(&state).Error; err != nil {
@@ -139,6 +149,7 @@ func minTime(a, b time.Time) time.Time {
 	return a
 }
 
+// sign prevents a caller from changing a returned date range before upload.
 func (s *store) sign(value string) string {
 	mac := hmac.New(sha256.New, []byte(s.key))
 	io.WriteString(mac, "messages.window."+value)
@@ -158,6 +169,8 @@ func (s *store) bounds(token string) (window, error) {
 	return window{time.Unix(start, 0).UTC(), time.Unix(end, 0).UTC(), token}, nil
 }
 
+// parseBatch validates every item before writes. Older signed-window uploads may count empty-body
+// attachment rows, which are skipped after their dates are checked.
 func parseBatch(raw []byte, w window) ([]Message, error) {
 	if !utf8.Valid(raw) {
 		return nil, errInvalid
@@ -221,6 +234,7 @@ func parseBatch(raw []byte, w window) ([]Message, error) {
 
 var errConflict = errors.New("request id reused")
 
+// save commits new rows, any event jobs, the receipt and the live checkpoint atomically.
 func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt, error) {
 	var envelope struct {
 		Window string `json:"window"`
@@ -286,6 +300,7 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 	return result, err
 }
 
+// ingest never logs or echoes message content. A success acknowledges committed state.
 func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if media != "application/json" {

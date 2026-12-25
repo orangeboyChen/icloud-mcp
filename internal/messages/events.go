@@ -49,6 +49,7 @@ type delivery struct {
 	Attempts       int
 }
 
+// events stores verified subscriptions and outbox jobs in the shared database.
 type events struct {
 	db      *gorm.DB
 	binding string
@@ -124,6 +125,7 @@ var (
 	errCallbackConnection  = errors.New("callback connection failed")
 )
 
+// callbackDial validates resolved addresses and dials only the checked IPs.
 func callbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), allowed []netip.Prefix) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -202,6 +204,7 @@ type eventResponse struct {
 func (w *eventResponse) Header() http.Header    { return w.header }
 func (w *eventResponse) WriteHeader(status int) { w.status = status }
 
+// wrap adds the Relay Events JSON-RPC methods to the stateless MCP transport.
 func (e events) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.Header.Get("Origin") != "" {
@@ -274,6 +277,7 @@ func (e events) wrap(next http.Handler) http.Handler {
 	})
 }
 
+// request verifies a receiver before persisting it. A new or changed subscription starts at this baseline.
 func (e events) request(ctx context.Context, method string, raw json.RawMessage) (any, int, string) {
 	if method == "events/list" {
 		return eventDefinition, 0, ""
@@ -328,6 +332,7 @@ func (e events) request(ctx context.Context, method string, raw json.RawMessage)
 	return map[string]any{"id": id, "refreshBefore": sub.Expires, "cursor": nil, "truncated": false}, 0, ""
 }
 
+// post signs the exact body bytes. Retries retain the same webhook ID.
 func (e events) post(ctx context.Context, sub subscription, id string, body []byte, verify bool) (int, string) {
 	if !e.allowedCallback(sub.URL) {
 		return 403, ""
@@ -366,6 +371,7 @@ func (e events) active(db *gorm.DB, now time.Time) *gorm.DB {
 }
 
 // Called only for the rows returned by INSERT ... ON CONFLICT DO NOTHING.
+// enqueue runs in the import transaction and receives only rows inserted by that transaction.
 func (e events) enqueue(tx *gorm.DB, rows []Message, now time.Time) error {
 	var subs []subscription
 	if err := e.active(tx, now).Select("id", "started").Find(&subs).Error; err != nil {
@@ -392,6 +398,7 @@ func (e events) pruneSubscriptions(ctx context.Context, now time.Time) error {
 	return e.db.WithContext(ctx).Where("expires <= ?", now).Delete(&subscription{}).Error
 }
 
+// run polls durable jobs. PostgreSQL SKIP LOCKED distributes attempts among replicas.
 func (e events) run(ctx context.Context) {
 	var pruneAfter time.Time
 	ticker := time.NewTicker(5 * time.Second)
@@ -419,6 +426,7 @@ func (e events) run(ctx context.Context) {
 	}
 }
 
+// deliver claims one due job in PostgreSQL before making its signed HTTP request.
 func (e events) deliver(ctx context.Context) (bool, error) {
 	worked := false
 	err := e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

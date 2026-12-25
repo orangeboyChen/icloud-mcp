@@ -6,7 +6,7 @@ This release covers Messages only. Each deployment owns one timeline. A read key
 
 ## Start locally with synthetic data
 
-Use a dedicated empty PostgreSQL database. Go 1.26 and Docker are supported. In a shell in this checkout, run:
+Use a dedicated empty PostgreSQL database. Go 1.26 and Docker are supported. Copy `.env.example` to `.env` to see the required settings. Replace its placeholder key values privately before starting the service. In a shell in this checkout, run:
 
 ```sh
 export DATABASE_URL='postgres://localhost/icloud_mcp?sslmode=disable'
@@ -15,7 +15,7 @@ export MCP_API_KEY="$(openssl rand -hex 32)"
 go run .
 ```
 
-Bind the listener to a private interface with `LISTEN_ADDR` (default `:8080`). Use TLS before connecting a phone. Expose only the two ingest paths to the phone and restrict `/mcp` to your client network or external auth sidecar. Each route uses a single `Authorization: Bearer <key>` header. Use distinct random keys of at least 24 characters. The MCP key is a full read credential. A separate OAuth sidecar can authenticate users and supply the upstream API key. Browser Origin headers are rejected. Disable proxy body, query and authorization logging. Protect the PostgreSQL volume and backups, including subscription signing secrets.
+Bind the listener to a private interface with `LISTEN_ADDR` (default `:8080`). Use TLS before connecting a phone. Expose only the two ingest paths to the phone and restrict `/mcp` to trusted clients. Each route uses a single `Authorization: Bearer <key>` header. Use distinct random keys of at least 24 characters. The MCP key is a full read credential. Browser Origin headers are rejected. Disable proxy body, query and authorization logging. Protect the PostgreSQL volume and backups, including subscription signing secrets.
 
 Run this synthetic backfill in another terminal with the same environment variables:
 

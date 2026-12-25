@@ -102,6 +102,7 @@ def build():
                                        "CoercionItemClass": "WFStringContentItem"})
         return text(ref)
 
+    # Repeat Results is the filtered list. Count and Combine Text consume the same list.
     has_body = str(uuid.uuid5(NAMESPACE, "text-only")).upper()
     body = action("gettext", WFTextActionText=as_text("body"))
     action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=0, WFCondition=100,
