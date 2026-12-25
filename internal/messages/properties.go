@@ -147,33 +147,45 @@ func projectedGUID(props map[string]any) string {
 	return ""
 }
 
-// The second key reproduces the prior groupid-only projection during migration.
-func urlConversationKey(raw string) (current, prior string) {
+// The peer is an address of the thread. It doesn't specify who sent a
+// particular message. The prior key reproduces the old groupid-only mapping.
+type projectedThread struct {
+	id    string
+	prior string
+	peer  string
+}
+
+func conversationFromURL(raw string) projectedThread {
 	values := messagesQuery(raw)
 	if len(values["groupid"]) > 1 {
-		return "", ""
+		return projectedThread{}
 	}
 	addresses := append(values["address"], values["addresses"]...)
 	id := strings.TrimSpace(values.Get("groupid"))
 	if id != "" {
-		prior = "group_" + digest([]byte(id))
-		direct := directKey(id)
-		if direct == "" {
-			return prior, prior
+		prior := "group_" + digest([]byte(id))
+		peer := directHandle(id)
+		if peer == "" || len(addresses) > 1 || len(addresses) == 1 && directHandle(addresses[0]) != peer {
+			return projectedThread{id: prior, prior: prior}
 		}
-		if len(addresses) > 1 || len(addresses) == 1 && directKey(addresses[0]) != direct {
-			return prior, prior
+		return projectedThread{id: directID(peer), prior: prior, peer: peer}
+	}
+	if len(addresses) == 1 {
+		if peer := directHandle(addresses[0]); peer != "" {
+			return projectedThread{id: directID(peer), peer: peer}
 		}
-		return direct, prior
 	}
-	if len(addresses) != 1 {
-		return "", ""
-	}
-	return directKey(addresses[0]), ""
+	return projectedThread{}
 }
 
+func directID(peer string) string {
+	return "direct_" + digest([]byte(peer))
+}
+
+var phoneFormatting = strings.NewReplacer(" ", "", "-", "", ".", "", "(", "", ")", "")
+
 // Do not guess a country code or combine phone and email identities from Contacts.
-func directKey(raw string) string {
+func directHandle(raw string) string {
 	handle := strings.TrimSpace(raw)
 	if strings.ContainsAny(handle, ",;\r\n") {
 		return ""
@@ -185,13 +197,13 @@ func directKey(raw string) string {
 		}
 		handle = local + "@" + strings.ToLower(domain)
 	} else {
-		handle = strings.NewReplacer(" ", "", "-", "", ".", "", "(", "", ")", "").Replace(handle)
+		handle = phoneFormatting.Replace(handle)
 		digits := strings.TrimPrefix(handle, "+")
 		if digits == "" || strings.Trim(digits, "0123456789") != "" {
 			return ""
 		}
 	}
-	return "direct_" + digest([]byte(handle))
+	return handle
 }
 
 func conversationKey(props map[string]any) string {
@@ -200,8 +212,8 @@ func conversationKey(props map[string]any) string {
 		return guid
 	}
 	raw, _ := props["conversationURL"].(string)
-	if id, _ := urlConversationKey(raw); id != "" {
-		return id
+	if thread := conversationFromURL(raw); thread.id != "" {
+		return thread.id
 	}
 	return participantKey(props, false)
 }

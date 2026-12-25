@@ -31,7 +31,8 @@ var errInvalid = errors.New("invalid batch")
 // One timeline per deployment. The Shortcut has no reliable per-device identifier.
 // Message stores the first accepted fields for a stable message ID. Overlap does not overwrite a row.
 type Message struct {
-	ID string `gorm:"primaryKey" json:"id"`
+	Peer string `json:"peer,omitempty" gorm:"-" jsonschema:"Direct conversation handle when available. Does not establish authorship."`
+	ID   string `gorm:"primaryKey" json:"id"`
 	// ReimportID records the current fallback digest for messages whose published
 	// primary key predates rename-safe grouping. Keep existing MCP and event IDs.
 	ReimportID string `gorm:"index" json:"-"`

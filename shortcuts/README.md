@@ -34,13 +34,15 @@ Apple [introduced Find Message and Find Conversation](https://support.apple.com/
 | Message → Date | `date` | Format Repeat Item → Date inline as ISO 8601 with time. A missing date stays null. |
 | Message → Body | `body` | Optional. Images and stickers can have no text. The workflow sends no attachment bytes. |
 | Message → Author as text | `sender` | The visible representation may be a contact label or empty. No guaranteed raw number. |
-| Conversation → Conversation GUID | `conversation_id` | The importer prefers the native ID and derives a local grouping key if missing. |
+| Conversation → Conversation GUID | `properties.conversation.conversationGUID` | Export once when present. The importer assigns the final `conversation_id`. |
 | Message → GUID | `source_id` via `properties.GUID` | Optional. Prefer this stable identity over fallback matching. |
 | Message → Service | `properties.service` | Keep the device representation. Recognized values also populate service. Direction remains unknown. |
 
 ### Dates and conversations on the phone
 
 The exporter renders the current Repeat Item's date directly in the record using the inline ISO 8601 projection with time, as in [Pebble Chat](https://github.com/coredevices/mobileapp/blob/master/iosApp/pebble-chat/make_pebble_chat.py#L200-L208). This bypasses the old date condition and its empty result branch. A phone may supply only whole seconds. Conversation activity, referenced-message dates and import time cannot establish the current message's date.
+
+The current phone record carries each conversation projection once. The service derives `conversation_id` on import. Older payloads and custom importers can still supply an explicit top-level `conversation_id`. A blank or omitted value starts normal resolution. The message source ID and the conversation ID have separate meanings.
 
 The workflow projects two different entities as URLs. The importer parses only `sms://open` and never opens a link. Treat both values as private. Test availability on the target iOS version with synthetic messages.
 
@@ -79,7 +81,7 @@ The Shortcut reads the inclusive dates from `GET /v1/messages/window`. An empty 
 {
   "window": "REPLACE_WITH_THE_GET_RESPONSE_WINDOW",
   "count": "1", "end": "1", "total": "1",
-  "records": "{\"date\":\"2026-01-01T12:00:01.125+08:00\",\"body\":\"Synthetic\\nsecond line\",\"sender\":\"Example sender\",\"conversation_id\":\"synthetic-thread\"}"
+  "records": "{\"date\":\"2026-01-01T12:00:01.125+08:00\",\"body\":\"Synthetic\\nsecond line\",\"sender\":\"Example sender\",\"properties\":{\"conversationURL\":\"sms://open?groupid=chat123\"}}"
 }
 ```
 

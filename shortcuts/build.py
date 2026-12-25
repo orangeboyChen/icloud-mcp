@@ -197,7 +197,6 @@ def build():
         "body": as_text("body"),
         "sender": as_text("author"),
         "properties": dictionary(props),
-        "conversation_id": as_text("conversation", "conversationGUID"),
     }))
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
     # Only match generated ASCII keys at object boundaries. JSON escapes quotes

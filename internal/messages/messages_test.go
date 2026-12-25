@@ -283,6 +283,79 @@ var _ = Describe("PostgreSQL import", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ack.Inserted).To(Equal(1))
 	})
+	It("resolves numeric service handles without a raw thread ID or a sender", func() {
+		for _, handle := range []string{"101", "000000000001", "001234567890123", "0000012345678901", "00000000000000000001"} {
+			fields := Fields{Body: "fixture", Date: new(time.Now()), Properties: map[string]any{
+				"conversationURL": "sms://open?groupid=" + handle,
+				"conversation":    map[string]any{"conversationGUID": "", "displayName": handle},
+			}}
+			msg, err := normalize(fields)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(msg.ConversationID).To(Equal(directID(handle)))
+			Expect(msg.directPeer()).To(Equal(handle))
+			Expect(msg.Sender).To(BeEmpty())
+		}
+		group := Message{Fields: Fields{ConversationID: "group_fixture", Properties: map[string]any{"conversationURL": "sms://open?groupid=101"}}}
+		Expect(group.directPeer()).To(BeEmpty())
+		group.ConversationID = directID("202")
+		Expect(group.directPeer()).To(BeEmpty())
+	})
+	It("reads a direct SMS peer without assuming an author, service, or direction", func(ctx SpecContext) {
+		w, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		// Long numeric service handles must remain exact, including leading zeros.
+		const peer = "00000000000000000001"
+		props := map[string]any{
+			"conversationURL": "sms://open?groupid=" + peer,
+			"conversation":    map[string]any{"conversationGUID": "", "displayName": "fixture"},
+			"author":          map[string]any{"display": "fixture", "phones": "000\n111"},
+			"GUID":            "", "service": "", "isRead": "否",
+		}
+		var lines []string
+		for i := 1; i <= 2; i++ {
+			props["messageURL"] = fmt.Sprintf("sms://open?message-guid=00000000-0000-4000-8000-%012d", i)
+			record := map[string]any{"date": w.Until, "body": "fixture", "properties": props}
+			if i == 1 {
+				record["properties"] = encode(props)
+				record["conversation_id"] = ""
+				record["sender"] = ""
+			}
+			lines = append(lines, encode(record))
+		}
+		records := strings.Join(lines, "\n")
+		ack, err := s.save(ctx, []byte(encode(batch{Window: w.Token, Count: "2", Records: &records})), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ack.Inserted).To(Equal(2))
+		filter := Filter{Peer: peer, Limit: 5}
+		Expect(filter.valid()).To(BeTrue())
+		chats, err := s.Conversations(ctx, filter)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(chats.Conversations).To(HaveLen(1))
+		chat := chats.Conversations[0]
+		Expect(chat.Peer).To(Equal(peer))
+		Expect(chat.ConversationID).To(HavePrefix("direct_"))
+		Expect(chat.Count).To(Equal(int64(2)))
+		page, err := s.List(ctx, filter)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(page.Messages).To(HaveLen(2))
+		for _, msg := range page.Messages {
+			Expect(msg.Sender).To(BeEmpty())
+			Expect(msg.Direction).To(Equal("unknown"))
+			Expect(msg.Service).To(Equal("unknown"))
+			Expect(msg.Peer).To(Equal(peer))
+			Expect(msg.ConversationID).To(Equal(chat.ConversationID))
+			Expect(msg.SourceID).NotTo(BeEmpty())
+		}
+		stored, err := s.Get(ctx, page.Messages[0].ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stored.Peer).To(Equal(peer))
+		Expect(toolCall(h, "list_conversations", filter, false)).To(ContainSubstring(peer))
+		toolCall(h, "list_messages", Filter{Peer: "101,202"}, true)
+		filter.Peer = "00000000000000000002"
+		subset, err := s.List(ctx, filter)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subset.Messages).To(BeEmpty())
+	})
 	It("accepts SMS without an author and emits only safe diagnostics", func(ctx SpecContext) {
 		var logs bytes.Buffer
 		previous := slog.Default()
@@ -399,7 +472,7 @@ var _ = Describe("PostgreSQL import", func() {
 		Expect(retry.Inserted).To(BeZero())
 	})
 	It("recognizes a single SMS or iMessage handle without selecting a group member", func() {
-		key := func(raw string) string { current, _ := urlConversationKey(raw); return current }
+		key := func(raw string) string { return conversationFromURL(raw).id }
 		direct := key("sms://open?address=+12025550101")
 		Expect(direct).To(HavePrefix("direct_"))
 		Expect(direct).NotTo(ContainSubstring("12025550101"))
@@ -428,7 +501,8 @@ var _ = Describe("PostgreSQL import", func() {
 	})
 	It("preserves message IDs and duplicate detection when upgrading single-handle URL keys", func(ctx SpecContext) {
 		raw := "sms://open?groupid=%2B12025550101"
-		key, prior := urlConversationKey(raw)
+		thread := conversationFromURL(raw)
+		key, prior := thread.id, thread.prior
 		Expect(prior).To(HavePrefix("group_"))
 		f := Fields{ConversationID: prior, Properties: map[string]any{"conversationURL": raw}, Body: "fixture", Date: new(time.Now().UTC().Truncate(time.Microsecond))}
 		old, err := normalize(f)

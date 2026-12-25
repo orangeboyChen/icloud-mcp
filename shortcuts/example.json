@@ -4,7 +4,6 @@
       "body": "Synthetic message with a quote \" and a newline\n🍊",
       "date": "2026-01-01T12:00:01.125+08:00",
       "sender": "Example sender",
-      "conversation_id": "synthetic-thread",
       "properties": {
         "GUID": "synthetic-message",
         "messageType": "reaction",
@@ -16,7 +15,11 @@
             "size": 420
           }
         ],
-        "isRead": false
+        "isRead": false,
+        "conversation": {
+          "conversationGUID": "synthetic-thread"
+        },
+        "conversationURL": "sms://open?groupid=chat123"
       }
     }
   ]

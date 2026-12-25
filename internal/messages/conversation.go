@@ -16,9 +16,9 @@ func rekeyMessage(row *Message) error {
 		}
 	} else if strings.HasPrefix(old, "group_") {
 		raw, _ := row.Properties["conversationURL"].(string)
-		current, prior := urlConversationKey(raw)
-		if old == prior {
-			row.ConversationID = current
+		thread := conversationFromURL(raw)
+		if old == thread.prior {
+			row.ConversationID = thread.id
 		}
 	}
 	if row.SourceID == "" {

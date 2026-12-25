@@ -87,7 +87,7 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(keys(tail["WFJSONValues"]),keys(post["WFJSONValues"]))
         self.assertEqual(keys(empty["WFJSONValues"]),{"count","records","window"})
         *_, record = [p for name,p in by_name if name.endswith(".dictionary") and "WFItems" in p]
-        self.assertEqual(keys(record["WFItems"]),{"date","body","sender","conversation_id","properties"})
+        self.assertEqual(keys(record["WFItems"]),{"date","body","sender","properties"})
         self.assertEqual(set(keys(record["WFItems"])),set(json.loads((ROOT/"shortcuts/example.json").read_text())["messages"][0]))
 
     def test_conversation_url_is_projected_from_the_conversation_entity(self):
@@ -103,6 +103,12 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(entity["OutputName"], "Repeat Item")
         self.assertEqual([step["CoercionItemClass"] for step in entity["Aggrandizements"]],
                          ["WFURLContentItem", "WFStringContentItem"])
+        nested = next(f for f in fields if f["WFKey"]["Value"]["string"] == "conversation")
+        members = nested["WFValue"]["Value"]["WFDictionaryFieldValueItems"]
+        guid = next(f for f in members if f["WFKey"]["Value"]["string"] == "conversationGUID")
+        token, = guid["WFValue"]["Value"]["attachmentsByRange"].values()
+        self.assertEqual([step["PropertyName"] for step in token["Aggrandizements"][:-1]],
+                         ["conversation", "conversationGUID"])
         url = next(f for f in fields if f["WFKey"]["Value"]["string"] == "conversationURL")
         ref, = url["WFValue"]["Value"]["attachmentsByRange"].values()
         prop, url_type, text_type = ref["Aggrandizements"]
