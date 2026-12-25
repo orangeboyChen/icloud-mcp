@@ -1,4 +1,5 @@
 """Check the unsigned artifact without access to Shortcuts or any private messages."""
+import hashlib
 import json
 import plistlib
 import re
@@ -63,7 +64,7 @@ class ShortcutTest(unittest.TestCase):
             seen.add(args["UUID"])
         self.assertEqual(properties, {"date", "body", "author", "person", "Phone Numbers",
                                       "GUID", "conversation", "recipients", "displayName",
-                                      "conversationGUID", "conversationName", "service"})
+                                      "conversationGUID", "conversationName", "service", "transferGUID"})
 
     def test_find_and_wire_shape(self):
         by_name = [(a["WFWorkflowActionIdentifier"], a["WFWorkflowActionParameters"]) for a in self.actions]
@@ -100,7 +101,7 @@ class ShortcutTest(unittest.TestCase):
         self.assertFalse(accepted(local, "【Fixture银行】text"))
         for code in ("", "123", "9000000", "chat12345", "13100000000", local):
             self.assertFalse(accepted(code, listed="13100000000\n012000000001"))
-        for label in ("", "【】", "【 】", "text【Fixture】", "\n【Fixture】", "[Fixture]", " 【Fixture】"):
+        for label in ("【】", "【 】", "text【Fixture】", "\n【Fixture】", "[Fixture]", " 【Fixture】"):
             self.assertTrue(accepted("78901", label))
         direct = "SMS;-;78901"
         for extra in (dict(phone=""), dict(display=""), dict(phone="", display="", guid=direct),
@@ -126,12 +127,12 @@ class ShortcutTest(unittest.TestCase):
         posts = simulate(self.actions, rows, "OFF", reports)
         self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nChat ID: 1\nOutside number format: 1\n"
                                    "Multiple recipients: 1\nNot on allowed list: 1\n"
-                                   "Missing or conflicting metadata: 1\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed"])
+                                   "Missing or conflicting metadata: 1\nTextless without stable ID: 0\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
         simulate(self.actions, [], "OFF", reports)
-        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0", "1"] + ["0"] * 9)
+        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0", "1"] + ["0"] * 10)
 
     def test_capped_search(self):
         rows = []
@@ -226,6 +227,67 @@ class ShortcutTest(unittest.TestCase):
         row["author"]["text"] = "78901"
         self.assertEqual(record()["sender"], "")
 
+    def test_transfer_only_fallback(self):
+        timestamp = "2026-01-01T00:00:01Z"
+        transfers = [f"00000000-0000-4000-8000-{i:012x}" for i in (1, 2)]
+        rows = [dict(fixture("78901", ""), date=timestamp, transferGUID=key,
+                     attachments=[{"name": "synthetic.bin", "url": "https://fixture.invalid/",
+                                   "size": 42, "bytes": "private bytes"}]) for key in transfers]
+
+        def export(items):
+            posts = simulate(self.actions, items, "OFF")
+            self.assertEqual(posts[0]["count"], "2")
+            return [json.loads(line) for line in posts[0]["records"].splitlines()]
+
+        first = export(rows)
+        # This is the only differing field that reaches mediaIdentity. The Go
+        # decoder consumes a JSON object stream in the attachments string.
+        keys = set()
+        for record, transfer in zip(first, transfers):
+            self.assertEqual(record["body"], "")
+            self.assertEqual(record["date"], timestamp)
+            digest = hashlib.sha256(("messages-transfer-v1:" + transfer).encode()).hexdigest()
+            self.assertEqual(json.loads(record["properties"]["attachments"]), {"sha256": digest})
+            keys.add(record["properties"].pop("attachments"))
+            for private in (transfer, "synthetic.bin", "fixture.invalid", "private bytes"):
+                self.assertNotIn(private, json.dumps(record))
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(first[0], first[1])
+        retry = export([dict(row, attachments=[], isRead=True) for row in reversed(rows)])
+        self.assertEqual({r["properties"]["attachments"] for r in retry}, keys)
+
+    def test_unknown_transfer_is_skipped_and_counted(self):
+        uid = "00000000-0000-4000-8000-000000000001"
+        base = dict(fixture("78901", ""), date="2026-01-01T00:00:01Z")
+        unknown = [dict(base, transferGUID=token) for token in (
+            "", "unavailable", "private.bin", "00000000-0000-0000-0000-000000000000", uid + "\n" + uid)]
+        unknown.extend([dict(base, transferGUID=uid, date=""), dict(base, attachments=[{"size": 10}])])
+        reports = []
+        posts = simulate(self.actions, unknown, "OFF", reports)
+        self.assertEqual(posts, [{"count": "0", "records": "", "window": "fixture"}])
+        self.assertIn(f"Textless without stable ID: {len(unknown)}\n", reports[0])
+        self.assertNotIn(uid, reports[0])
+        native = [dict(base, GUID=uid), dict(base, url="sms://open?message-guid=" + uid)]
+        rows = [dict(base, transferGUID="at_0_" + uid), *unknown, *native, dict(base, body="plain")]
+        post, = simulate(self.actions, rows, "OFF")
+        self.assertEqual(post["count"], "4")
+        records = [json.loads(line) for line in post["records"].splitlines()]
+        self.assertTrue(records[0]["properties"]["attachments"])
+        self.assertEqual([r["properties"]["attachments"] for r in records[1:]], [""] * 3)
+
+    def test_transfer_is_evaluated_only_after_local_gates(self):
+        class Forbidden(dict):
+            def get(self, key, default=None):
+                if key == "transferGUID":
+                    raise AssertionError("unexpected media projection")
+                return super().get(key, default)
+
+        rows = [fixture("chat12345", ""), fixture("13100000000", ""), fixture("123", ""),
+                fixture("78901", "", recipients=[1, 2]), fixture("78901", "", phone="99999"),
+                fixture("78901", "plain"), dict(fixture("78901", ""), GUID="00000000-0000-4000-8000-000000000002")]
+        post, = simulate(self.actions, list(map(Forbidden, rows)), "OFF")
+        self.assertEqual(post["count"], "2")
+
     def test_filtered_pages(self):
         for n in (0, 1, 3, 4, 5, 8, 9):
             bodies = [f"plain {i}" for i in range(n)]
@@ -245,7 +307,7 @@ class ShortcutTest(unittest.TestCase):
                 for row in records:
                     self.assertEqual(row["properties"], {"conversationURL": "sms://open?groupid=78901",
                                                          "conversation": {"conversationGUID": ""}, "service": "",
-                                                         "GUID": "", "messageURL": ""})
+                                                         "GUID": "", "messageURL": "", "attachments": ""})
 
 
 def fixture(handle, body, *, phone=None, display=None, recipients=None, name="", guid="", service=""):
@@ -359,7 +421,7 @@ def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00
                 if searches is not None:
                     searches.append((lower, upper))
                 lo, hi = map(datetime.fromisoformat, (lower, upper))
-                value = [row for row in messages if lo <= datetime.fromisoformat(row.get("date", lower)) <= hi][:500]
+                value = [row for row in messages if lo <= datetime.fromisoformat(row.get("date") or lower) <= hi][:500]
             elif kind == "getitemfromlist":
                 value = render(p["WFInput"])[p["WFItemIndex"] - 1]
             elif kind == "adjustdate":
@@ -381,6 +443,10 @@ def simulate(actions, messages, listed, reports=None, *, start="2025-01-01T00:00
             elif kind == "text.replace":
                 replacement = re.sub(r"\$(\d)", r"\\g<\1>", p["WFReplaceTextReplace"])
                 value = re.sub(p["WFReplaceTextFind"].replace(r"\z", r"\Z"), replacement, render(p["WFInput"]))
+            elif kind == "hash":
+                projection = render(p["WFInput"])
+                assert p["WFHashType"] == "SHA256"
+                value = hashlib.sha256(projection.encode()).hexdigest()
             elif kind == "count":
                 value = len(render(p["Input"]))
             elif kind == "setvariable":

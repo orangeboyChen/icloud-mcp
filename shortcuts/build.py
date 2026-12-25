@@ -182,7 +182,7 @@ def build():
         }])
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    for bucket in ("Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "Selected"):
+    for bucket in ("Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "NoIdentity", "Selected"):
         reset(bucket)
     selected = {"Type": "Variable", "VariableName": "Selected"}
     # Never filter or send a saturated result. Narrow it at a real message
@@ -308,6 +308,30 @@ def build():
     guid = matches(text(plain("GUID")), r"\A" + UUID + r"\z")
     message_url = matches(text(output(loop, "Repeat Item", coerce("WFURLContentItem"), string)),
                           r"\Asms://open\?message-guid=" + UUID + r"\z")
+    # The server hashes media projections for dated textless rows without
+    # a source ID. A thread and a timestamp alone would merge unrelated files.
+    # Reset the projection and overwrite the identity on every eligible row.
+    reset("MediaIdentity")
+    direct_identity = matches(text(output(body, "Text"), guid, message_url), r"\A[\s\S]+\z")
+    assign("Identity", direct_identity)
+    fallback = condition("textless-fallback", count_items(direct_identity), 4, WFNumberValue=0)
+    transfer = matches(text(plain("transferGUID")),
+                       r"\A(?:at_[0-9]{1,4}_)?(?!0{8}-(?:0{4}-){3}0{12}\z)" + UUID + r"\z")
+    # Only an entity transfer identifier with a date can reach Generate Hash.
+    # Never coerce a file to text, read its contents or hash a filename.
+    valid = require_one("dated-transfer", matches(
+        text(message_date, "\n", transfer), r"\A[0-9]{4}-[^\n]+T[^\n]+\n[^\n]+\z"))
+    material = action("gettext", WFTextActionText=text("messages-transfer-v1:", transfer))
+    hashed = action("hash", WFInput=attachment(output(material, "Text")), WFHashType="SHA256")
+    digest = matches(text(output(hashed, "Hash")), r"\A[0-9a-fA-F]{64}\z")
+    assign("Identity", digest)
+    # The existing ingest decoder reads a sequence of JSON objects from text.
+    # Only a fixed-width hex match can be interpolated here.
+    media = action("gettext", WFTextActionText=text('{"sha256":"', digest, '"}'))
+    assign("MediaIdentity", output(media, "Text"))
+    close(valid)
+    close(fallback)
+    identified = require_one("identified", variable("Identity"))
     record = action("dictionary", WFItems=dictionary({
         "date": text(message_date),
         "body": text(output(body, "Text")),
@@ -318,10 +342,12 @@ def build():
             "service": text(service),
             "GUID": text(guid),
             "messageURL": text(message_url),
+            "attachments": text(variable("MediaIdentity")),
         }),
     }))
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
     action("appendvariable", WFVariableName="Selected", WFInput=attachment(output(serialized, "Text")))
+    reject_else(identified, "NoIdentity")
     reject_else(verified, "Ambiguous")
     reject_else(allowed, "Unlisted")
     close(multiple)
@@ -444,6 +470,7 @@ def build():
                    "\nMultiple recipients: ", bucket_size("Multiple"),
                    "\nNot on allowed list: ", bucket_size("Unlisted"),
                    "\nMissing or conflicting metadata: ", bucket_size("Ambiguous"),
+                   "\nTextless without stable ID: ", bucket_size("NoIdentity"),
                    "\nAccepted: ", wire_total,
                    "\nLast page: ", variable("Wire"), "\nReceipt: ", variable("Receipt"))
     action("showresult", Text=summary)
