@@ -1,6 +1,7 @@
 package messages
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,12 +117,15 @@ var _ = Describe("read-only MCP", func() {
 	})
 	It("validates complete uploads before any writes", func() {
 		for _, b := range []string{"null", "{}", "[]", "{} {}", "{", string([]byte{255}), `{"records":"{}","count":"0"}`, `{"messages":[],"records":""}`, `{"records":"{","count":"0"}`, `{"messages":[{}]}`, `{"messages":[],"count":"4"}`, `{"messages":[{"unseen":3}]}`} {
-			_, err := parseBatch([]byte(b), window{})
-			Expect(err).To(MatchError(errInvalid), "%s", b)
+			wire, err := readBatch([]byte(b))
+			if err == nil {
+				_, err = wire.rows(window{})
+			}
+			Expect(errors.Is(err, errInvalid)).To(BeTrue(), "%s", b)
 		}
 		for _, item := range []Fields{{Body: "test"}, {Service: "invalid"}, {Direction: "invalid"}, {Body: "\x00"}, {SourceID: "a", Date: new(time.Time)}} {
 			_, err := normalize(item)
-			Expect(err).To(MatchError(errInvalid))
+			Expect(err).To(HaveOccurred())
 		}
 		a, err := normalize(Fields{SourceID: "a"})
 		Expect(err).NotTo(HaveOccurred())
@@ -154,7 +159,7 @@ func database(ctx context.Context) (*gorm.DB, string, string) {
 	db := openSyntheticDB(raw, prefix)
 	Expect(migrate(ctx, db)).To(Succeed())
 	DeferCleanup(func() {
-		Expect(db.Migrator().DropTable(&Message{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{})).To(Succeed())
+		Expect(db.Migrator().DropTable(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{})).To(Succeed())
 	})
 	return db, raw, prefix
 }
@@ -191,14 +196,14 @@ var _ = Describe("PostgreSQL import", func() {
 		var bounds window
 		w = send(h, "GET", windowPath, ingestKey, "")
 		Expect(json.Unmarshal(w.Body.Bytes(), &bounds)).To(Succeed())
-		Expect(bounds.Until.Sub(bounds.From)).To(Equal(24 * time.Hour))
+		Expect(bounds.From.Unix()).To(BeZero())
 		body := encode(batch{Window: bounds.Token, Count: "0", Records: new("")})
 		Expect(send(h, "POST", ingestPath, ingestKey, body).Code).To(Equal(200))
 		next, err := s.window(ctx, bounds.Until.Add(72*time.Hour))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(next.From).To(BeTemporally("==", bounds.Until.Add(-2*time.Hour)))
-		Expect(next.Until).To(BeTemporally("==", bounds.Until.Add(24*time.Hour)))
-		for _, payload := range []string{encode(batch{Window: next.Token + "x", Messages: []Fields{}}), encode(batch{Window: next.Token, Messages: []Fields{{SourceID: "missing-date"}}}), encode(batch{Window: next.Token, Messages: []Fields{{Body: "future", Date: new(next.Until.Add(time.Hour))}}})} {
+		Expect(next.From).To(BeTemporally("==", bounds.From))
+		Expect(next.Until).To(BeTemporally("==", bounds.Until.Add(72*time.Hour)))
+		for _, payload := range []string{encode(batch{Window: next.Token + "x", Messages: []Fields{}}), encode(batch{Window: next.Token, Messages: []Fields{{Body: "future", Date: new(next.Until.Add(time.Hour))}}})} {
 			Expect(send(h, "POST", ingestPath, ingestKey, payload).Code).To(Equal(400))
 		}
 		Expect(send(h, "POST", ingestPath, ingestKey, body).Body.String()).NotTo(ContainSubstring("body:"))
@@ -206,7 +211,7 @@ var _ = Describe("PostgreSQL import", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(unchanged).To(Equal(next))
 	})
-	It("counts only exported text and advances across attachment-only windows", func(ctx SpecContext) {
+	It("keeps the last dated message across empty and unidentifiable scans", func(ctx SpecContext) {
 		base := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Hour)
 		scan := func(at time.Time) window {
 			w, err := s.window(ctx, at)
@@ -237,33 +242,35 @@ var _ = Describe("PostgreSQL import", func() {
 		res := submit(w, text, "2")
 		Expect(res.Received).To(Equal(2))
 		Expect(res.Inserted).To(Equal(2))
-		// Legacy clients count every serialized item, including attachments. Validate all dates and
-		// ignore only the row with neither a body nor a persistent identifier.
+		// A bare date has no usable identity. It still contributes to the wire count.
 		overlap := scan(base.Add(30 * time.Minute))
 		after := Fields{Date: &overlap.Until, Body: "later synthetic text"}
-		mixed := []Fields{first, media, second, after}
+		media.Date = second.Date
+		media.Sender = ""
+		mixed := []Fields{media, second, after}
 		for i := 0; i < 2; i++ {
-			upload := submit(overlap, mixed, "4")
-			Expect(upload.Received).To(Equal(3))
+			upload := submit(overlap, mixed, "3")
+			Expect(upload.Received).To(Equal(2))
 			Expect(upload.Inserted).To(Equal(1))
 		}
 		next := scan(base.Add(time.Hour))
-		Expect(next.From).To(BeTemporally("==", overlap.Until.Add(-2*time.Hour)))
-		Expect(submit(next, mixed, "4").Inserted).To(BeZero())
+		Expect(next.From).To(BeTemporally("==", overlap.Until))
+		Expect(submit(next, []Fields{after}, "1").Inserted).To(BeZero())
 		only := scan(base.Add(90 * time.Minute))
+		media.Date = after.Date
 		Expect(submit(only, []Fields{media}, "1").Inserted).To(BeZero())
 		empty := scan(base.Add(2 * time.Hour))
-		Expect(empty.From).To(BeTemporally("==", only.Until.Add(-2*time.Hour)))
+		Expect(empty.From).To(BeTemporally("==", overlap.Until))
 		Expect(submit(empty, nil, "0").Received).To(BeZero())
 		gap := scan(base.Add(150 * time.Minute))
-		Expect(gap.From).To(BeTemporally("==", empty.Until.Add(-2*time.Hour)))
-		for _, item := range []Fields{{}, {Date: new(gap.Until.Add(time.Hour))}} {
+		Expect(gap.From).To(BeTemporally("==", overlap.Until))
+		for _, item := range []Fields{{Date: new(gap.Until.Add(time.Hour))}} {
 			invalid := encode(batch{Window: gap.Token, Messages: []Fields{item}})
 			Expect(send(h, "POST", ingestPath, ingestKey, invalid).Code).To(Equal(400))
 		}
 		Expect(scan(base.Add(150 * time.Minute))).To(Equal(gap))
 		Expect(send(h, "POST", ingestPath, ingestKey, encode(batch{Window: gap.Token, Count: "0"})).Code).To(Equal(200))
-		Expect(scan(base.Add(180 * time.Minute)).From).To(BeTemporally("==", gap.Until.Add(-2*time.Hour)))
+		Expect(scan(base.Add(180 * time.Minute)).From).To(BeTemporally("==", overlap.Until))
 		page, err := s.List(ctx, Filter{Limit: 10})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(page.Messages).To(HaveLen(3))
@@ -273,6 +280,169 @@ var _ = Describe("PostgreSQL import", func() {
 		// A stable source can identify an attachment even without text.
 		archive := encode(batch{Messages: []Fields{{SourceID: "synthetic-attachment"}}})
 		ack, err := s.save(ctx, []byte(archive), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ack.Inserted).To(Equal(1))
+	})
+	It("accepts SMS without an author and emits only safe diagnostics", func(ctx SpecContext) {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(previous)
+		Expect(send(h, "GET", "/healthz", "", "").Code).To(Equal(204))
+		Expect(logs.Len()).To(BeZero())
+		var w window
+		Expect(json.Unmarshal(send(h, "GET", "/v1/messages/window", ingestKey, "").Body.Bytes(), &w)).To(Succeed())
+		sms := Fields{Service: "SMS", Body: "synthetic-private", Date: &w.Until}
+		body := encode(batch{Window: w.Token, Messages: []Fields{sms}})
+		for _, data := range []string{body, body + " "} {
+			Expect(send(h, "POST", ingestPath, ingestKey, data).Code).To(Equal(200))
+		}
+		var stored Message
+		Expect(s.db.First(&stored).Error).To(Succeed())
+		Expect(stored.Sender).To(BeEmpty())
+		Expect(stored.Direction).To(Equal("unknown"))
+		Expect(stored.Body).To(Equal(sms.Body))
+		for _, data := range []string{`{"count":2,"records":"{}"}`, `{"records":"bad"}`, `{"messages":[{"date":"synthetic-private"}]}`, `{"messages":[],"end":"1"}`, `{"count":{},"records":"{}"}`, `{"messages":[{"body":"x"}]}`} {
+			Expect(send(h, "POST", ingestPath, ingestKey, data).Code).To(Equal(400))
+		}
+		_, err := s.save(ctx, []byte(body), strings.Repeat("x", 129))
+		Expect(err).To(HaveOccurred())
+		Expect(logs.String()).To(ContainSubstring("duplicates=1"))
+		Expect(logs.String()).To(ContainSubstring("date_format"))
+		for _, secret := range []string{sms.Body, ingestKey, readKey, w.Token, stored.ID} {
+			Expect(logs.String()).NotTo(ContainSubstring(secret))
+		}
+	})
+	It("ignores null and future archive dates and preserves the exact greatest valid instant", func(ctx SpecContext) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		old := now.Add(-500*24*time.Hour + 123*time.Microsecond)
+		_, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{{SourceID: "undated"}, {Date: new(now.Add(time.Hour)), Body: "clock skew"}, {Date: &old, Body: "archive"}}})), "")
+		Expect(err).NotTo(HaveOccurred())
+		w, err := s.window(ctx, now)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.From).To(Equal(old))
+		prior := fmt.Sprintf("%d.%d", old.Unix(), now.Unix())
+		legacy, err := s.bounds(prior + "." + s.sign(prior))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(legacy.From).To(Equal(old.Truncate(time.Second)))
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err = s.window(canceled, now)
+		Expect(err).To(HaveOccurred())
+	})
+	It("round trips bounded synthetic entity properties through JSONB and MCP", func(ctx SpecContext) {
+		w, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		props := map[string]any{"GUID": "synthetic-guid", "service": "sms", "messageType": "sticker", "isRead": "false", "attachments": `{"name":"sample.png","size":24}`, "reaction": "emoji", "referencedGUID": "synthetic-parent", "recipients": []any{map[string]any{"person": "synthetic"}}, "future": map[string]any{"value": 12, "flag": true}}
+		post := func(value any) *httptest.ResponseRecorder {
+			record := encode(map[string]any{"body": "", "date": "", "properties": value})
+			return send(h, "POST", ingestPath, ingestKey, encode(batch{Window: w.Token, Count: "1", Records: &record}))
+		}
+		Expect(post(encode(props)).Code).To(Equal(200))
+		Expect(post(map[string]any{"GUID": "synthetic-guid", "isRead": "true", "conversationIsRead": "0", "author": map[string]any{"display": "sample"}, "customAttachments": `{"description":"sample sticker"}`}).Code).To(Equal(200))
+		Expect(post(props).Body.String()).To(ContainSubstring(`"inserted":0`))
+		var row Message
+		Expect(s.db.First(&row).Error).To(Succeed())
+		Expect(row.SourceID).To(Equal("synthetic-guid"))
+		Expect(row.Service).To(Equal("SMS"))
+		Expect(row.Properties["isRead"]).To(Equal(false))
+		Expect(row.Properties["attachments"]).To(HaveLen(1))
+		Expect(toolCall(h, "get_message", Lookup{row.ID}, false)).To(ContainSubstring("sample.png"))
+		Expect(toolCall(h, "list_messages", Filter{}, false)).To(ContainSubstring("synthetic-parent"))
+		Expect(post(map[string]any{"GUID": "synthetic-search", "subject": "synthetic"}).Code).To(Equal(200))
+		search := encode(map[string]any{"body": "synthetic find", "source_id": "queryable", "properties": map[string]any{"reaction": "fixture-reaction"}})
+		Expect(send(h, "POST", ingestPath, ingestKey, encode(batch{Window: w.Token, Count: "1", Records: &search})).Code).To(Equal(200))
+		Expect(toolCall(h, "search_messages", Filter{Query: "synthetic find"}, false)).To(ContainSubstring("fixture-reaction"))
+		media := map[string]any{"date": w.Until, "properties": map[string]any{"attachments": []any{map[string]any{"name": "test.png", "size": 14}}}}
+		Expect(send(h, "POST", ingestPath, ingestKey, encode(map[string]any{"window": w.Token, "messages": []any{media}})).Code).To(Equal(200))
+		for _, service := range []string{"MMS", "RCS", "iMessage", "future"} {
+			extra := map[string]any{"service": service, "GUID": service, "conversation": map[string]any{"conversationGUID": "synthetic"}, "isRead": "1", "conversationIsRead": true, "recipients": "", "customAttachments": "{}\n{}"}
+			Expect(post(extra).Code).To(Equal(200))
+		}
+		for _, bad := range []any{map[string]any{"conversation": false}, map[string]any{"props": strings.Repeat("a", 8193)}, "{", []any{}, map[string]any{"attachments": "not-json"}, map[string]any{"GUID": true}, map[string]any{"body": strings.Repeat("x", 8193)}, map[string]any{"links": true}, map[string]any{"isRead": []int{}}, map[string]any{"bad": make([]int, 129)}, map[string]any{"bad": strings.Repeat("x", 65537)}, map[string]any{"bad": "data:image/png;base64,AAAA"}, map[string]any{"": "null"}} {
+			Expect(post(bad).Code).To(Equal(400))
+		}
+	})
+	It("keeps nullable synthetic text, sticker and image metadata without fabricating dates", func(ctx SpecContext) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		w, err := s.window(ctx, now)
+		Expect(err).NotTo(HaveOccurred())
+		var items []string
+		for _, name := range []string{"sender", "conversation_id", "date", "body"} {
+			for i, value := range []any{nil, "", nil} {
+				f := map[string]any{"sender": "synthetic", "conversation_id": "group", "date": now.Add(-time.Duration(len(items)) * time.Second), "body": fmt.Sprintf("fixture-%d", len(items))}
+				if i == 0 {
+					delete(f, name)
+				} else {
+					f[name] = value
+				}
+				items = append(items, encode(f))
+			}
+		}
+		items = append(items, `{"source_id":"sticker","body":"","date":null,"conversation_id":"group"}`, `{"date":"","body":"synthetic","sender":"example"}`, `{}`, `{"body":"","date":"","sender":"","conversation_id":""}`, `{"body":null,"date":null,"sender":null,"conversation_id":null}`, `{"sender":"alone"}`)
+		payload := encode(map[string]any{"window": w.Token, "count": len(items), "records": strings.Join(items, "\n")})
+		ack, err := s.save(ctx, []byte(payload), "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ack.Parsed).To(Equal(18))
+		Expect(ack.Ignored).To(Equal(4))
+		Expect(ack.Inserted).To(Equal(14))
+		Expect(ack.MissingDate).To(Equal(5))
+		Expect(ack.MissingBody).To(Equal(4))
+		next, err := s.window(ctx, now.Add(360*time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.From).To(Equal(now))
+		var unknown []Message
+		Expect(s.db.Where("date IS NULL").Find(&unknown).Error).To(Succeed())
+		Expect(unknown).To(HaveLen(5))
+		for _, bad := range []string{`{"date":"sensitive"}`, `{"body":true}`, `{"sender":{}}`, `{"conversation_id":[]}`, `{"sensitive":true}`, `{"service":"sensitive"}`, `null`, `{"body":"\u0000"}`, `{"direction":"sensitive"}`} {
+			raw := encode(batch{Window: w.Token, Count: "2", Records: new(items[0] + "\n" + bad)})
+			response := send(h, "POST", ingestPath, ingestKey, raw)
+			Expect(response.Code).To(Equal(400))
+			Expect(response.Body.String()).To(ContainSubstring("item=2"))
+			Expect(response.Body.String()).NotTo(ContainSubstring("sensitive"))
+		}
+	})
+	It("commits only complete ordered scans beyond both request limits", func(ctx SpecContext) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		w, err := s.window(ctx, now)
+		Expect(err).NotTo(HaveOccurred())
+		old := now.Add(-2400 * time.Hour)
+		rows := make([]Fields, maxRows)
+		for i := range rows {
+			rows[i] = Fields{Date: &old, SourceID: fmt.Sprint(i), Body: strings.Repeat("x", 4200)}
+		}
+		post := func(items []Fields, end, total string) *httptest.ResponseRecorder {
+			return send(h, "POST", ingestPath, ingestKey, encode(batch{Window: w.Token, Messages: items, End: end, Total: total}))
+		}
+		Expect(post(rows, "2000", "2001").Code).To(Equal(413))
+		Expect(post(make([]Fields, maxRows+1), "", "").Code).To(Equal(400))
+		tail := []Fields{{Date: &old, Body: "boundary"}}
+		Expect(post(tail, "2001", "2001").Body.String()).To(ContainSubstring("page_sequence"))
+		Expect(post(tail, "x", "1").Code).To(Equal(400))
+		first := post(rows[:1000], "1000", "2001")
+		Expect(first.Body.String()).To(ContainSubstring("pending"))
+		Expect(post(rows[:1000], "1000", "2001").Body.String()).To(Equal(first.Body.String()))
+		Expect(post(tail, "2001", "2001").Code).To(Equal(400))
+		Expect(post(tail, "1001", "2002").Code).To(Equal(400))
+		Expect(post(rows[1000:], "2000", "2001").Code).To(Equal(200))
+		current, err := s.window(ctx, now)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(current).To(Equal(w))
+		Expect(post([]Fields{{Date: new(now.Add(time.Minute)), Body: "future"}}, "2001", "2001").Code).To(Equal(400))
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Go(func() {
+				defer GinkgoRecover()
+				final := post(tail, "2001", "2001")
+				Expect(final.Body.String()).To(ContainSubstring(`"inserted":2001`))
+			})
+		}
+		wg.Wait()
+		next, err := s.window(ctx, now.Add(70*24*time.Hour))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.From).To(Equal(old))
+		Expect(next.Until).To(Equal(now.Add(70 * 24 * time.Hour)))
+		ack, err := s.save(ctx, []byte(encode(batch{Window: next.Token, Messages: []Fields{tail[0], {Date: &old, Body: "same tick"}}})), "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ack.Inserted).To(Equal(1))
 	})

@@ -258,6 +258,7 @@ func (e events) wrap(next http.Handler) http.Handler {
 				return
 			}
 			result, code, reason := e.request(r.Context(), rpc.Method, rpc.Params)
+			slog.Info("event negotiation", "method", rpc.Method, "rpc_code", code)
 			reply := map[string]any{"jsonrpc": "2.0", "id": rpc.ID}
 			if code == 0 {
 				reply["result"] = result
@@ -314,6 +315,7 @@ func (e events) request(ctx context.Context, method string, raw json.RawMessage)
 		challenge := rand.Text()
 		body, _ := json.Marshal(map[string]string{"type": "verification", "challenge": challenge})
 		code, ack := e.post(ctx, sub, "msg_verification_"+rand.Text(), body, true)
+		slog.Info("callback verification", "status", code, "matched", hmac.Equal([]byte(challenge), []byte(ack)))
 		if code < 200 || code >= 300 || !hmac.Equal([]byte(challenge), []byte(ack)) {
 			return nil, -32015, "Callback verification failed"
 		}
@@ -465,6 +467,7 @@ func (e events) deliver(ctx context.Context) (bool, error) {
 			}
 		}
 		retry := code == 0 || code == 408 || code == 429 || code >= 500
+		slog.Info("callback delivery", "status", code, "retry", retry && row.Attempts < 5, "removed", code == 410)
 		if !retry || row.Attempts >= 5 {
 			return tx.Delete(&row).Error
 		}

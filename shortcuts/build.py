@@ -43,7 +43,7 @@ def text(*parts):
 
 
 def dictionary(items):
-    fields = [{"WFItemType": 0, "WFKey": text(k), "WFValue": v} for k, v in items.items()]
+    fields = [{"WFItemType": 1 if v["WFSerializationType"] == "WFDictionaryFieldValue" else 0, "WFKey": text(k), "WFValue": v} for k, v in items.items()]
     return {"WFSerializationType": "WFDictionaryFieldValue", "Value": {"WFDictionaryFieldValueItems": fields}}
 
 
@@ -61,7 +61,7 @@ def build():
     action("comment", WFCommentActionText=(
         "Configure the next two Text actions privately. Use your HTTPS origin without a trailing slash "
         "and the ingest key only. Run manually while unlocked first. This reads Messages and sends "
-        "dates, text and available author and conversation fields to that server."))
+        "text, dates, sender and participant contact details, conversation previews, locations, links, reactions, referenced text and attachment metadata to that server."))
     host = action("gettext", WFTextActionText=text(BASE))
     secret = action("gettext", WFTextActionText=text(KEY))
     headers = dictionary({"Authorization": text("Bearer ", output(secret, "Text"))})
@@ -89,6 +89,7 @@ def build():
                     "WFActionParameterFilterTemplates": [date_filter]}},
                 WFContentItemLimitEnabled=False, WFContentItemSortProperty="date",
                 WFContentItemSortOrder="Oldest First")
+    total = action("count", Input=attachment(output(found, "Messages")), WFCountType="Items")
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
     loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
                   WFInput=attachment(output(found, "Messages")))
@@ -102,33 +103,119 @@ def build():
                                        "CoercionItemClass": "WFStringContentItem"})
         return text(ref)
 
-    # Repeat Results is the filtered list. Count and Combine Text consume the same list.
-    has_body = str(uuid.uuid5(NAMESPACE, "text-only")).upper()
-    body = action("gettext", WFTextActionText=as_text("body"))
-    action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=0, WFCondition=100,
-           WFInput={"Type": "Variable", "Variable": attachment(output(body, "Text"))})
+    def condition(label, ref, comparison, **params):
+        uid = str(uuid.uuid5(NAMESPACE, label)).upper()
+        action("conditional", GroupingIdentifier=uid, WFControlFlowMode=0, WFCondition=comparison,
+               WFInput={"Type": "Variable", "Variable": attachment(ref)}, **params)
+        return uid
+
+    def close(uid):
+        return action("conditional", GroupingIdentifier=uid, WFControlFlowMode=2)
+
+    # Never run Format Date on Nothing. A missing property stays empty.
+    has_date = condition("has-date", item("date"), 100)
     date = action("format.date", WFDate=attachment(item("date")), WFDateFormatStyle="Custom",
                   WFDateFormat="yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX", WFDateFormatLocale="en_US_POSIX")
+    action("conditional", GroupingIdentifier=has_date, WFControlFlowMode=1)
+    action("gettext", WFTextActionText=text(""))
+    formatted = close(has_date)
+    def project_list(path, columns):
+        # Encode projections individually so display labels containing commas,
+        # quotes or newlines cannot change the array boundaries.
+        uid = str(uuid.uuid5(NAMESPACE, ".".join(path))).upper()
+        each = action("repeat.each", GroupingIdentifier=uid, WFControlFlowMode=0,
+                      WFInput=attachment(item(*path)))
+
+        def value(*steps):
+            return text(output(each, "Repeat Item 2", *steps))
+
+        entry = action("dictionary", WFItems=dictionary({k: value(*steps) for k, steps in columns.items()}))
+        action("gettext", WFTextActionText=text(output(entry, "Dictionary")))
+        results = action("repeat.each", GroupingIdentifier=uid, WFControlFlowMode=2)
+        joined = action("text.combine", text=attachment(output(results, "Repeat Results")), WFTextSeparator="New Lines")
+        return text(output(joined, "Combined Text"))
+
+    def coerce(kind):
+        return {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": kind}
+
+    def contact(*path):
+        # Only use the person supplied with this result. Never search Contacts.
+        return {key: text(output(loop, "Repeat Item", *(field(k) for k in path), field("person"),
+                                 *steps)) for key, steps in person_fields.items()}
+
+    string = coerce("WFStringContentItem")
+    person_fields = {"display": [string]}
+    for key, prop in [("phones", "Phone Numbers"), ("emails", "Email Addresses")]:
+        person_fields[key] = [coerce("WFContactContentItem"),
+                              {"Type": "WFPropertyVariableAggrandizement", "PropertyName": prop}, string]
+    file_fields = {key: [coerce("WFGenericFileContentItem"),
+                         {"Type": "WFPropertyVariableAggrandizement", "PropertyName": prop}, string]
+                   for key, prop in [("name", "Name"), ("extension", "File Extension"), ("size", "File Size")]}
+
+    props = {name: as_text(name) for name in (
+        "GUID", "transferGUID", "messageType", "subject", "service", "messageEffect",
+        "reaction", "notificationIdentifier")}
+    props.update({
+        "author": dictionary(contact("author")),
+        "isRead": as_text("isRead"),
+        "attributes": project_list(("attributes",), {"value": [string]}),
+        "referencedGUID": as_text("referencedMessage", "GUID"),
+        "referencedMessage": dictionary({k: as_text("referencedMessage", k)
+                                         for k in ("GUID", "transferGUID", "messageType", "subject", "date", "body")}),
+        "attachments": project_list(("attachments",), file_fields),
+        "audioMessage": project_list(("audioMessage",), file_fields),
+        "customAttachments": project_list(("customAttachments",), {
+            k: [field(k), string] for k in ("sourceName", "description")}),
+        "locations": project_list(("locations",), {"place": [string]}),
+        "links": project_list(("links",), {"url": [coerce("WFURLContentItem"), string]}),
+        "recipients": project_list(("conversation", "recipients"), {
+            k: [field("person"), *steps] for k, steps in person_fields.items()}),
+        "conversationAttributes": project_list(("conversation", "attributes"), {"value": [string]}),
+        "conversation": dictionary({k: as_text("conversation", k) for k in (
+            "conversationGUID", "conversationName", "displayName", "previewText", "dateLastActive")}),
+        "conversationIsRead": as_text("conversation", "isRead"),
+    })
+    metadata = action("dictionary", WFItems=dictionary(props))
     record = action("dictionary", WFItems=dictionary({
-        "date": text(output(date, "Formatted Date")),
-        "body": text(output(body, "Text")),
+        "date": text(output(formatted, "If Result")),
+        "body": as_text("body"),
         "sender": as_text("author"),
+        "properties": text(output(metadata, "Dictionary")),
         "conversation_id": as_text("conversation", "conversationGUID"),
     }))
-    action("gettext", WFTextActionText=text(output(record, "Dictionary")))
-    action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=1)
+    serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
+    action("appendvariable", WFVariableName="Page", WFInput=attachment(output(serialized, "Text")))
+    page = {"Type": "Variable", "VariableName": "Page"}
+    size = action("count", Input=attachment(page), WFCountType="Items")
+
+    def send_page(count, position):
+        lines = action("text.combine", text=attachment(page), WFTextSeparator="New Lines")
+        action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
+               WFHTTPBodyType="JSON", WFJSONValues=dictionary({
+                   "window": text(read_window("window")), "count": text(output(count, "Count")),
+                   "records": text(output(lines, "Combined Text")),
+                   "end": text(position), "total": text(output(total, "Count")),
+               }))
+
+    # Bound the doubly escaped JSON even for large text fields. A missed page
+    # causes the next cumulative position check to fail on the server.
+    full = condition("full", output(size, "Count"), 4, WFNumberValue=16)
+    send_page(size, output(loop, "Repeat Index"))
+    empty = action("nothing")
+    action("setvariable", WFVariableName="Page", WFInput=attachment(output(empty, "Nothing")))
+    close(full)
     action("nothing")
-    action("conditional", GroupingIdentifier=has_body, WFControlFlowMode=2)
-    result = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
-    # Nothing in the otherwise branch contributes no Repeat Result. Both actions
-    # consume the same serialized dictionaries, including an empty result set.
-    count = action("count", Input=attachment(output(result, "Repeat Results")), WFCountType="Items")
-    lines = action("text.combine", text=attachment(output(result, "Repeat Results")), WFTextSeparator="New Lines")
+    action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
+    remaining = action("count", Input=attachment(page), WFCountType="Items")
+    tail = condition("tail", output(remaining, "Count"), 2, WFNumberValue=0)
+    send_page(remaining, output(total, "Count"))
+    close(tail)
+    zero = condition("empty", output(total, "Count"), 4, WFNumberValue=0)
     action("downloadurl", WFURL=address("ingest"), WFHTTPMethod="POST", WFHTTPHeaders=headers,
            WFHTTPBodyType="JSON", WFJSONValues=dictionary({
-               "window": text(read_window("window")), "count": text(output(count, "Count")),
-               "records": text(output(lines, "Combined Text")),
+               "window": text(read_window("window")), "count": text("0"), "records": text(""),
            }))
+    close(zero)
     action("nothing")
     return {
         "WFWorkflowActions": actions,

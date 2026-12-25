@@ -82,7 +82,7 @@ var _ = Describe("durable message callbacks", func() {
 		Expect(checks).To(Equal(1))
 		first, err := s.window(ctx, time.Now().Add(-time.Minute))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(db.Model(&subscription{}).Where("1=1").Update("started", first.From.Add(-time.Hour)).Error).To(Succeed())
+		Expect(db.Model(&subscription{}).Where("1=1").Update("started", first.Until.Add(-time.Hour)).Error).To(Succeed())
 		bootstrap := batch{Window: first.Token, Messages: []Fields{{Date: &first.Until, Body: "private bootstrap"}}}
 		Expect(send(h, "POST", ingestPath, ingestKey, encode(bootstrap)).Code).To(Equal(200))
 		Expect(send(h, "POST", ingestPath, ingestKey, `{"messages":[{"source_id":"archive","body":"private backfill"}]}`).Code).To(Equal(200))
@@ -91,7 +91,7 @@ var _ = Describe("durable message callbacks", func() {
 	upload := func(ctx context.Context, id string) string {
 		delta, err := s.window(ctx, time.Now())
 		Expect(err).NotTo(HaveOccurred())
-		date := delta.Until.Add(-time.Second)
+		date := delta.Until.Add(-time.Millisecond)
 		return encode(batch{Window: delta.Token, Messages: []Fields{
 			{SourceID: id, Date: &date, Body: "private fixture", Sender: "private sender", Direction: "incoming"},
 			{SourceID: id, Date: &date, Body: "private fixture", Sender: "private sender", Direction: "incoming"},

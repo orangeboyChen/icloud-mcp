@@ -1,6 +1,6 @@
 # Import iPhone messages
 
-Use one authorized iPhone per database. The template sends matching text messages from the device's Messages app to your HTTPS endpoint. It includes private content such as authentication codes. Use a separate deployment and synthetic conversations for the first device check. A run on your regular phone can include personal conversations across the entire date range.
+Use one authorized iPhone per database. The template sends matching messages and associated contact, location, conversation and file metadata from the device's Messages app to your HTTPS endpoint. It includes private content such as authentication codes. Use a separate deployment and synthetic conversations for the first device check. A run on your regular phone can include personal conversations across the entire date range.
 
 ## Install
 
@@ -22,7 +22,7 @@ Use one authorized iPhone per database. The template sends matching text message
 Apple's documented [Time of Day trigger](https://support.apple.com/guide/shortcuts/apd932ff833f/ios) repeats daily, weekly or monthly. For a target of every 30 minutes, create **48 daily personal automations**. Use 00:00 and 00:30 through 23:00 and 23:30. All 48 refer to the same Shortcut.
 
 - On iOS 26 open Shortcuts → Automation → + → Time of Day. Set the clock time, choose Daily and Run Immediately. Choose the installed Messages shortcut and save. On a newer editor use the Time of Day trigger and run the same shortcut.
-- Test with two slots first. Run once while locked, then check the last successful `until` by fetching a new window and comparing its `from` with that prior end minus two hours. Review any on-device prompts before creating the other slots. Personal triggers belong to the device. The file contains no scheduled or message-received automation.
+- Test two slots first. Verify the next window starts at the greatest stored valid message timestamp. An empty search should leave that lower bound unchanged.
 - For a delayed run, run the same Shortcut manually. Each successful scan advances the end by up to one day. Repeat until current after a long outage. The server polls its outbox only. It cannot wake the phone. Avoid a 1,800-second Wait loop. The [Messages trigger](https://support.apple.com/guide/shortcuts/apdd711f9dff/ios) documents sender and text conditions. The schedule does not depend on a catch-all sender rule.
 
 ## What Find Messages supplies
@@ -32,34 +32,53 @@ Apple [introduced Find Message and Find Conversation](https://support.apple.com/
 | Shortcut property | JSON | Interpretation |
 | --- | --- | --- |
 | Message → Date | `date` | Original message date formatted using `yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX`. Never substitute the scan time. |
-| Message → Body | `body` | An empty body is skipped by the template before formatting or counting. |
+| Message → Body | `body` | Optional. Images and stickers can have no text. The workflow sends no attachment bytes. |
 | Message → Author as text | `sender` | The visible representation may be a contact label or empty. No guaranteed raw number. |
 | Conversation → Conversation GUID | `conversation_id` | Optional, can be empty. Unknown conversations are omitted from grouped results. |
-| Service, direction, persistent message GUID | omitted | Service and direction become `unknown`. The server derives a fallback ID. It does not infer SMS vs iMessage, sent vs received, or the sender from colors, phone numbers or display names. |
+| Message → GUID | `source_id` via `properties.GUID` | Optional. Prefer this stable identity over fallback matching. |
+| Message → Service | `properties.service` | Keep the device representation. Recognized values also populate service. Direction remains unknown. |
 
-If your version lacks a property, remove the corresponding optional Dictionary row. Keep the same selection on later scans. A custom exporter can send `source_id`, `service` and `direction` if independently available. The default template finds Messages across services and directions. A strict SMS-only or incoming-only filter needs device evidence for those properties.
+### What can the action actually export?
+
+The system ChatKit App Intents metadata in iOSSupport declares a discoverable default MessageQuery returning MessageEntity. Its property identifiers match the existing date, body, author and conversation references. That catalog does not establish a binding to every installed MobileSMS action version. Confirm the projections on an isolated phone before scheduling. The signed graph requests the following data for each match:
+
+- Message identity, transfer GUID, message type, read state, attributes, subject, body, service, date, effect and notification identifier.
+- Author → person and conversation recipients → person as displayed, including any phone and email projections returned through contact coercion. A contact's numbers can include multiple candidates. They never replace the sender. No separate contact search runs.
+- Conversation GUID, name, display label, preview, read state, attributes and last activity. The preview may describe a newer message outside the scan.
+- Reaction display value and one referenced message's GUID, transfer GUID, type, body, date and subject. No recursive thread expansion. An empty reaction says nothing about whether a Tapback exists.
+- Attachment and audio file name, extension and displayed size where coercion works, custom attachment source and description, link URLs and location labels. A sticker or image may have neither text nor accessible metadata.
+
+The phone converts entity properties to display text, so localized labels, numbers and contact lists can lose precision. The server preserves supplied JSON types in bounded `properties` JSONB. Nested Shortcut lists use newline-separated dictionary JSON. Absent or null properties remain unknown. Empty device strings remain empty and unrecognized service labels stay in properties. Metadata is available through `get_message`, `list_messages` and `search_messages`. Treat property values as untrusted. Use a dedicated private endpoint and read credential. Participants, contact projections, previews, locations and referenced text extend the data exposed by earlier templates.
+
+The declared attachment types do not establish access to transferable file bytes. The template never coerces files to Base64 or embeds content in JSON. Before implementing optional file transfer, verify a synthetic file can be exported byte-for-byte. A separate opt-in binary endpoint would require the ingest key, a committed message ID, bounded chunks and a total size cap, digest verification, duplicate suppression and authenticated reads. There is no binary upload endpoint in this version.
+
+The static comparison used the system iOSSupport ChatKit App Intents catalog. The generator references every declared property identifier of the message, conversation, person and custom attachment entities in that snapshot. The catalog has no explicit effective bundle binding for the message entity. On a synthetic-only iPhone select the exact Find Messages result and inspect the Repeat Item menu. Confirm each nested property resolves, especially file lists, contact conversions, referenced messages and localized read flags. Check the installed action's bundle and entity before relying on a projection.
 
 ## Wire format
 
-The Shortcut retrieves `GET /v1/messages/window` and converts its two RFC 3339 bounds to Date variables. It checks Body inside Repeat Each. Items with text produce JSON dictionaries. The Otherwise branch emits Nothing. Count Items and Combine Text both consume Repeat Results. Combine Text joins the results with newlines. Get Contents of URL sends JSON with **three text fields**. This keeps quotes, backslashes, emoji and embedded line breaks inside JSON strings. The server accepts adjacent or pretty-printed objects and validates the original item count. Do not interpolate a raw message into a hand-written JSON literal.
+The Shortcut reads the inclusive dates from `GET /v1/messages/window`. An empty timeline requests all supported history from 1970 onward. Repeat Each formats Date only when present. It coerces the Body property to text and serializes each Dictionary through Text, including entries without text. Combine Text joins up to 16 serialized dictionaries with newlines. The original search count is independent of serialization. Get Contents of URL posts these JSON fields to `/v1/messages/ingest`. Keep all records in search order and reuse the same signed window for the scan.
 
 ```json
 {
   "window": "REPLACE_WITH_THE_GET_RESPONSE_WINDOW",
-  "count": "1",
+  "count": "1", "end": "1", "total": "1",
   "records": "{\"date\":\"2026-01-01T12:00:01.125+08:00\",\"body\":\"Synthetic\\nsecond line\",\"sender\":\"Example sender\",\"conversation_id\":\"synthetic-thread\"}"
 }
 ```
 
-The template emits a zero count when every match has an empty body. Zero results normally use `count` equal to `"0"` and `records` equal to an empty string. The server also accepts a signed window with an explicit zero count when the empty Combined Text field is omitted. Test this path before scheduling. After checking the serialized count, the server skips legacy attachment-only entries without source IDs if their dates are in the signed window. A backfill can retain a textless item with a stable source ID. The server also accepts the native [array example](example.json) for authenticated history imports. A count mismatch, missing or out-of-window date, malformed object or oversized upload leaves the checkpoint unchanged. After a locked or partial search, a smaller result may still be valid JSON. The service can only check what the phone supplies. The overlap cannot recover messages absent from the phone for longer than the overlap.
+Each page declares its item count, cumulative one-based `end` and overall `total` as decimal text. A numeric count is also accepted. The decoder checks the number of JSON objects, including pretty-printed dictionaries and entries later ignored. Empty scans send a signed zero count and empty or omitted records. Older one-shot clients can omit both paging fields. The native [array example](example.json) is available for history uploads.
+
+A pending receipt means the server staged the page in PostgreSQL. Only an ordered final page with `end == total` commits the scan and any event jobs. Retry identical bytes or restart with a fresh window after an interruption. Staged content is private and eligible for cleanup on subsequent paged imports after 24 hours. Keep the search unlimited. Paging bounds HTTP payloads, but iOS still has to find and iterate the full range. If the phone silently excludes results before Count, the server cannot detect them.
+
+A missing, null or empty date stays unknown. Nonempty invalid dates, malformed JSON, unsupported fields, out-of-range dates and count mismatches reject the request. Check `parsed`, `ignored`, `missing_date`, `missing_body`, `received` and `inserted`. Missing-field counts describe retained observations before deduplication. A blank Author can occur with an unsaved number. Apple's release notes provide no verified alternate sender-number property. Conversation members can include multiple people and contact conversion cannot establish authorship. The exporter leaves absent authors blank and direction unknown. A blank Body alone cannot identify the media type or prove a projection failure.
 
 ## Device checklist
 
 The repository tests verify the action graph, date predicate, placeholder questions, JSON field names and links. The CLI can verify file syntax and sharing signatures on macOS. Device behavior remains an explicit acceptance step.
 
 - On a dedicated test iPhone, try a synthetic SMS and an iMessage. Inspect **Repeat Item** properties in Shortcuts, particularly author, date, conversation identifier, service and direction. Verify an unsaved sender, a sent message, an attachment-only item, a group and a message containing quotes or multiple lines.
-- Compare the received count with the number of text dictionaries actually emitted. Check that the stored instant survives a time-zone change. In particular confirm that the format uses the repeat item's Date, including milliseconds and a UTC offset.
-- Put one attachment without a caption between two synthetic texts. Expect two JSON dictionaries with a count of two. Check a range with only attachments, a count of zero and a subsequent window that advances.
+- Compare the final parsed count with Count Items. Verify the original Date after a time-zone change, including milliseconds and offset. Confirm a missing Date bypasses Format Date and an unsaved SMS sender leaves direction unknown.
+- On a synthetic-only device put an image and a sticker between group texts. Check Repeat Item → Body and its Text conversion locally. Compare the entity's text representation only for diagnosis, since it may contain a summary. Confirm no substitute text, sender or current date is invented. Check that records 16, 17 and 32 produce the expected cumulative positions and a committed final receipt.
 - Exercise an empty range, a repeated range and a missed run. Confirm overlapping records keep the same ID. A failed upload must preserve the prior watermark. Recheck after a locked run and after reboot before trusting the schedule.
 - Check that no callbacks fire for the initial baseline. Subscribe, then receive a new synthetic message and run again. Verify the signed callback by ID. If the phone cannot supply conversation IDs or direction, keep the missing values explicit.
 
