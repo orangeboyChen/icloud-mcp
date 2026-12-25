@@ -47,8 +47,6 @@ def dictionary(items):
     return {"WFSerializationType": "WFDictionaryFieldValue", "Value": {"WFDictionaryFieldValueItems": fields}}
 
 
-# ICU Match Text runs on the phone. A label in a quote or on line two is insufficient.
-TAG = r"^【(?![^\S\r\n]*】)[^】\r\n]+】"
 STANDARD = r"(?:[0-9]{5}|106[0-9]*)"
 SHORT = r"[0-9]{3,6}"
 LANDLINE = r"0[1-9][0-9]{8,10}"
@@ -82,7 +80,7 @@ def build():
 
     action("comment", WFCommentActionText=(
         "Configure the next four Text actions privately: HTTPS origin, ingest key and optional "
-        "allowlist (OFF or one exact number per line) and local diagnostics (ON for manual runs). Only tagged notifications from verified direct "
+        "allowlist (OFF or one exact number per line) and local diagnostics (ON for manual runs). Only messages from verified direct "
         "threads qualify. Five-digit and 106-prefix codes are included automatically. "
         "Eligible text may contain security codes. Check the destination and test with synthetic data first."))
     host = action("gettext", WFTextActionText=text(BASE))
@@ -132,7 +130,7 @@ def build():
         action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    for bucket in ("Prefix", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "Selected"):
+    for bucket in ("GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "Selected"):
         reset(bucket)
     selected = {"Type": "Variable", "VariableName": "Selected"}
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
@@ -173,11 +171,6 @@ def build():
         action("appendvariable", WFVariableName=bucket, WFInput=attachment(output(marker, "Text")))
         close(gate)
 
-    # Project Body first. Only the original, untrimmed message text is tested.
-    body = action("gettext", WFTextActionText=text(plain("body")))
-    tag = matches(text(output(body, "Text")), TAG)
-    tagged = require_one("prefix", tag)
-
     # A chat... URL fails before looking at any participant or author.
     thread = action("gettext", WFTextActionText=text(output(
         loop, "Repeat Item", field("conversation"), coerce("WFURLContentItem"), string)))
@@ -207,6 +200,7 @@ def build():
     allowed = require_one("authorized", matches(text(output(normalized, "Text"), "\n", listed), ALLOWED))
     verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
 
+    body = action("gettext", WFTextActionText=text(plain("body")))
     # Only these two restricted ID projections and the validated direct thread
     # may reach the optional server metadata. Do not serialize a Message entity.
     message_date = output(loop, "Repeat Item", field("date"), {
@@ -234,7 +228,6 @@ def build():
     reject_else(address_ok, "Format")
     reject_else(valid_url, "GroupID")
     reject_else(known, "Ambiguous")
-    reject_else(tagged, "Prefix")
     action("nothing")
     action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
@@ -289,7 +282,6 @@ def build():
 
     retrieved = count_items(output(found, "Messages"))
     summary = text("Retrieved: ", retrieved,
-                   "\nPrefix rejected: ", rejected("Prefix"),
                    "\nChat ID: ", rejected("GroupID"),
                    "\nOutside number format: ", rejected("Format"),
                    "\nMultiple recipients: ", rejected("Multiple"),

@@ -86,7 +86,7 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(keys(record["WFItems"]), {"date", "body", "properties"})
 
     def test_rules(self):
-        def accepted(handle, label="【Fixture】text", listed="OFF", **extra):
+        def accepted(handle, label="plain text", listed="OFF", **extra):
             return bool(simulate(self.actions, [fixture(handle, label, **extra)], listed)[0]["records"])
 
         for code in ("78901", "90001", "10600000000"):
@@ -100,7 +100,7 @@ class ShortcutTest(unittest.TestCase):
         for code in ("", "123", "9000000", "chat12345", "13100000000", local):
             self.assertFalse(accepted(code, listed="13100000000\n012000000001"))
         for label in ("", "【】", "【 】", "text【Fixture】", "\n【Fixture】", "[Fixture]", " 【Fixture】"):
-            self.assertFalse(accepted("78901", label))
+            self.assertTrue(accepted("78901", label))
         direct = "SMS;-;78901"
         for extra in (dict(phone=""), dict(display=""), dict(phone="", display="", guid=direct),
                       dict(phone="", recipients=[], service="SMS"),
@@ -115,7 +115,7 @@ class ShortcutTest(unittest.TestCase):
 
     def test_local_counts(self):
         tag = "【Fixture】synthetic"
-        rows = [fixture("78901", "excluded"), fixture("chat12345", tag),
+        rows = [fixture("123", "excluded"), fixture("chat12345", tag),
                 fixture("13100000000", tag), fixture("78901", tag, recipients=[1, 2]),
                 fixture("78901", tag, phone="", display=""), fixture("78901", tag, phone="")]
         rows[-1].pop("author")
@@ -123,19 +123,19 @@ class ShortcutTest(unittest.TestCase):
         rows[-1]["service"] = "SMS"
         reports = []
         posts = simulate(self.actions, rows, "OFF", reports)
-        self.assertEqual(reports, ["Retrieved: 6\nPrefix rejected: 1\nChat ID: 1\nOutside number format: 1\n"
-                                   "Multiple recipients: 1\nNot on allowed list: 0\n"
+        self.assertEqual(reports, ["Retrieved: 6\nChat ID: 1\nOutside number format: 1\n"
+                                   "Multiple recipients: 1\nNot on allowed list: 1\n"
                                    "Missing or conflicting metadata: 1\nAccepted: 1"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
         simulate(self.actions, [], "OFF", reports)
-        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0"] * 8)
+        self.assertEqual(re.findall(r"[0-9]+", reports[0]), ["0"] * 7)
 
     def test_filtered_pages(self):
         for n in (0, 1, 3, 4, 5, 8, 9):
-            bodies = [f"【Fixture】{i}" for i in range(n)]
-            rows = [fixture("78901", "excluded")]
+            bodies = [f"plain {i}" for i in range(n)]
+            rows = [fixture("123", "excluded")]
             for body in bodies:
                 rows.extend([fixture("78901", body), fixture("123", "【Fixture】excluded")])
             posts = simulate(self.actions, rows, "OFF")

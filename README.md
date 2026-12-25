@@ -35,7 +35,7 @@ The response counts parsed items, ignored items without sufficient identity, acc
 
 Follow the [Shortcut guide](shortcuts/README.md) to build or import the placeholder template, check the exported fields and configure personal automations. The phone initiates every upload. A half-hour cadence requires device automations. A notification can reach your callback after the next committed import. If a run is missed, the server asks for the missing range on the next run.
 
-The shared Shortcut filters on the phone before counting and paging. It sends tagged direct notifications from five-digit or 106-prefix numbers and optional exact short codes or landlines. The body can include one-time codes. Replace any older automation to apply these rules. Previously imported records remain accessible and the server API still supports custom clients.
+The shared Shortcut filters on the phone before counting and paging. It sends direct messages regardless of body text from five-digit or 106-prefix numbers and optional exact short codes or landlines. The body can include one-time codes. Replace any older automation to apply these rules. Previously imported records remain accessible and the server API still supports custom clients.
 
 ## Shortcut setup
 
