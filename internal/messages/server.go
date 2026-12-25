@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -56,16 +57,20 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey))}
 		go s.events.run(ctx)
 	}
+	slog.Info("messages ready", "events", c.Events)
 	return s.handler(c.ReadKey), func() { pool.Close() }, nil
 }
 
 // migrate creates the shared schema inside one transaction.
 func migrate(ctx context.Context, db *gorm.DB) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.AutoMigrate(&Message{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}); err != nil {
+		if err := tx.AutoMigrate(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}); err != nil {
 			return err
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&checkpoint{ID: 1}).Error
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&checkpoint{ID: 1}).Error; err != nil {
+			return err
+		}
+		return migrateConversationKeys(tx)
 	})
 }
 
@@ -82,12 +87,14 @@ func protect(key string, handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Header.Get("Origin") != "" {
+			slog.Warn("origin rejected", "status", 403)
 			http.Error(w, "browser origin rejected", 403)
 			return
 		}
 		headers := r.Header.Values("Authorization")
 		if len(headers) != 1 || subtle.ConstantTimeCompare([]byte(headers[0]), []byte("Bearer "+key)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
+			slog.Warn("access rejected", "status", 401)
 			http.Error(w, "unauthorized", 401)
 			return
 		}
@@ -101,6 +108,11 @@ func (s *store) handler(readKey string) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	mux.Handle("GET /v1/messages/window", protect(s.key, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		window, err := s.window(r.Context(), time.Now())
+		if err != nil {
+			slog.Warn("window", "status", 503, "reason", "storage")
+		} else {
+			slog.Info("window", "status", 200, "from", window.From, "until", window.Until)
+		}
 		respond(w, window, err)
 	})))
 	mux.Handle("POST /v1/messages/ingest", protect(s.key, http.HandlerFunc(s.ingest)))

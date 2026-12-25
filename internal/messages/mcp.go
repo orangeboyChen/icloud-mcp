@@ -25,6 +25,7 @@ type reader interface {
 
 // Filter selects messages by literal text and phone-exported metadata.
 type Filter struct {
+	Peer           string     `json:"peer,omitempty" jsonschema:"Exact direct thread phone number or email in either direction."`
 	Query          string     `json:"query,omitempty" jsonschema:"Literal case-insensitive body substring"`
 	Sender         string     `json:"sender,omitempty"`
 	ConversationID string     `json:"conversation_id,omitempty"`
@@ -40,6 +41,7 @@ type Page struct {
 	Next     *int      `json:"next_offset,omitempty"`
 }
 type Chat struct {
+	Peer           string     `json:"peer,omitempty"`
 	ConversationID string     `json:"conversation_id"`
 	Latest         *time.Time `json:"latest"`
 	Count          int64      `json:"count"`
@@ -53,6 +55,9 @@ type Lookup struct {
 }
 
 func (f Filter) valid() bool {
+	if len(f.Peer) > 8192 || (f.Peer != "" && directHandle(f.Peer) == "") {
+		return false
+	}
 	return f.Limit >= 0 && f.Limit <= 100 && f.Offset >= 0 && f.Offset <= 1000000 && len(f.Query) <= 1024 && len(f.Sender) <= 1024 && len(f.ConversationID) <= 1024 &&
 		(f.From == nil || f.Until == nil || f.From.Before(*f.Until))
 }
@@ -62,6 +67,9 @@ func (s *store) filtered(ctx context.Context, f Filter) *gorm.DB {
 	db := s.db.WithContext(ctx).Model(&Message{})
 	if f.Query != "" {
 		db = db.Where("strpos(lower(body),lower(?)) > 0", f.Query)
+	}
+	if f.Peer != "" {
+		db = db.Where("conversation_id = ?", directID(directHandle(f.Peer)))
 	}
 	if f.Sender != "" {
 		db = db.Where("sender = ?", f.Sender)
@@ -122,6 +130,20 @@ func trimPage[T any](items []T, f Filter) ([]T, *int) {
 	return items[:f.Limit], &next
 }
 
+// Derive the handle on read, including for existing rows. Never guess an
+// author from a group or the other phone numbers on a contact card.
+func (m Message) directPeer() string {
+	if !strings.HasPrefix(m.ConversationID, "direct_") {
+		return ""
+	}
+	raw, _ := m.Properties["conversationURL"].(string)
+	thread := conversationFromURL(raw)
+	if thread.id != m.ConversationID {
+		return ""
+	}
+	return thread.peer
+}
+
 func (s *store) List(ctx context.Context, f Filter) (Page, error) {
 	var rows []Message
 	if err := s.filtered(ctx, f).Find(&rows).Error; err != nil {
@@ -130,11 +152,15 @@ func (s *store) List(ctx context.Context, f Filter) (Page, error) {
 	orderedMessages(rows)
 	page := Page{Messages: rows}
 	page.Messages, page.Next = trimPage(page.Messages, f)
+	for i := range page.Messages {
+		page.Messages[i].Peer = page.Messages[i].directPeer()
+	}
 	return page, nil
 }
 func (s *store) Get(ctx context.Context, id string) (Message, error) {
 	var row Message
 	err := s.db.WithContext(ctx).Take(&row, "id = ?", id).Error
+	row.Peer = row.directPeer()
 	return row, err
 }
 func (s *store) Conversations(ctx context.Context, f Filter) (Chats, error) {
@@ -146,6 +172,9 @@ func (s *store) Conversations(ctx context.Context, f Filter) (Chats, error) {
 	for _, row := range rows {
 		chat := byID[row.ConversationID]
 		chat.ConversationID = row.ConversationID
+		if chat.Count == 0 {
+			chat.Peer = row.directPeer()
+		}
 		chat.Count++
 		if compareMessageDate(row.Date, chat.Latest) < 0 {
 			chat.Latest = row.Date

@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
@@ -20,33 +22,40 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// maxRows bounds each scan before storage or outbox fan-out.
+// maxRows bounds each POST before storage or outbox fan-out.
 const maxRows = 2000
 
-var errInvalid = errors.New("invalid import")
+var errIdentity = errors.New("missing_identity")
+var errInvalid = errors.New("invalid batch")
 
 // One timeline per deployment. The Shortcut has no reliable per-device identifier.
 // Message stores the first accepted fields for a stable message ID. Overlap does not overwrite a row.
 type Message struct {
-	ID     string `gorm:"primaryKey" json:"id"`
-	Fields `gorm:"embedded"`
+	Peer string `json:"peer,omitempty" gorm:"-" jsonschema:"Direct conversation handle when available. Does not establish authorship."`
+	ID   string `gorm:"primaryKey" json:"id"`
+	// ReimportID records the current fallback digest for messages whose published
+	// primary key predates rename-safe grouping. Keep existing MCP and event IDs.
+	ReimportID string `gorm:"index" json:"-"`
+	Fields     `gorm:"embedded"`
 }
 
 // Fields contains only values exported by the phone. Missing metadata stays missing.
 type Fields struct {
-	SourceID       string     `json:"source_id,omitempty"`
-	Date           *time.Time `gorm:"index:timeline,sort:desc" json:"date"`
-	Sender         string     `json:"sender,omitempty"`
-	ConversationID string     `gorm:"index" json:"conversation_id,omitempty"`
-	Service        string     `json:"service"`
-	Direction      string     `json:"direction"`
-	Body           string     `json:"body"`
+	SourceID       string         `json:"source_id,omitempty"`
+	Date           *time.Time     `gorm:"index:timeline,sort:desc" json:"date"`
+	Sender         string         `json:"sender,omitempty"`
+	ConversationID string         `gorm:"index" json:"conversation_id,omitempty"`
+	Service        string         `json:"service"`
+	Direction      string         `json:"direction"`
+	Body           string         `json:"body"`
+	Properties     map[string]any `json:"properties,omitempty" gorm:"type:jsonb;serializer:json"`
 }
 
-// checkpoint holds the greatest fully acknowledged live phone window for this timeline.
+// The singleton serializes imports. Through is only a legacy-compatible event baseline marker.
 type checkpoint struct {
-	ID      int `gorm:"primaryKey;autoIncrement:false"`
-	Through time.Time
+	GroupingVersion int
+	ID              int `gorm:"primaryKey;autoIncrement:false"`
+	Through         time.Time
 }
 
 // window is a short-lived, signed date range bound to the ingest key.
@@ -61,16 +70,23 @@ type batch struct {
 	Window   string   `json:"window"`
 	Messages []Fields `json:"messages"`
 	Records  *string  `json:"records"`
-	Count    string   `json:"count"`
+	End      string   `json:"end,omitempty"`
+	Total    string   `json:"total,omitempty"`
+	Count    string   `json:"count,omitempty"`
 }
 
 // receipt binds an idempotency key to a payload digest and the original result counts.
 type receipt struct {
-	Key       string    `gorm:"primaryKey" json:"-"`
-	Digest    string    `json:"-"`
-	Received  int       `json:"received"`
-	Inserted  int       `json:"inserted"`
-	CreatedAt time.Time `json:"-"`
+	Key         string    `gorm:"primaryKey" json:"-"`
+	Digest      string    `json:"-"`
+	Received    int       `json:"received"`
+	Inserted    int       `json:"inserted"`
+	Parsed      int       `json:"parsed"`
+	MissingBody int       `json:"missing_body"`
+	MissingDate int       `json:"missing_date"`
+	Ignored     int       `json:"ignored"`
+	Pending     bool      `json:"pending,omitempty"`
+	CreatedAt   time.Time `json:"-"`
 }
 
 // store shares the message database and, when enabled, the transactional outbox.
@@ -86,6 +102,9 @@ func digest(data []byte) string {
 }
 
 func normalize(f Fields) (Message, error) {
+	if err := project(&f); err != nil {
+		return Message{}, err
+	}
 	if f.Service == "" {
 		f.Service = "unknown"
 	}
@@ -95,58 +114,63 @@ func normalize(f Fields) (Message, error) {
 	switch f.Service {
 	case "SMS", "iMessage", "RCS", "MMS", "unknown":
 	default:
-		return Message{}, errInvalid
+		return Message{}, errors.New("service")
 	}
 	switch f.Direction {
 	case "incoming", "outgoing", "unknown":
 	default:
-		return Message{}, errInvalid
+		return Message{}, errors.New("direction")
 	}
 	if len(f.Body) > 128<<10 || len(f.Sender) > 1024 || len(f.ConversationID) > 1024 || len(f.SourceID) > 512 ||
 		strings.ContainsAny(f.Body+f.Sender+f.ConversationID+f.SourceID, "\x00") {
-		return Message{}, errInvalid
+		return Message{}, errors.New("field_size_or_nul")
 	}
 	var identity []byte
 	if f.Date != nil {
 		t := f.Date.UTC().Truncate(time.Microsecond)
 		if t.Year() < 1970 || t.Year() > 9999 {
-			return Message{}, errInvalid
+			return Message{}, errors.New("date_range")
 		}
 		f.Date = &t
 	}
 	if f.SourceID != "" {
 		identity = []byte("source:" + f.SourceID)
 	} else {
-		if f.Date == nil || f.Body == "" {
-			return Message{}, errInvalid
+		// A bare timestamp or contact cannot distinguish two observations.
+		hasPeer := f.Sender != "" || f.ConversationID != ""
+		stable := f
+		// Keep existing IDs independent of mutable recipient lists and read state.
+		stable.Properties = nil
+		if f.Date == nil {
+			if f.Body == "" || !hasPeer {
+				return Message{}, errIdentity
+			}
+		} else if f.Body == "" {
+			stable.Properties = mediaIdentity(f.Properties)
+			if !hasPeer && len(stable.Properties) == 0 {
+				return Message{}, errIdentity
+			}
 		}
-		identity, _ = json.Marshal(f)
+		identity, _ = json.Marshal(stable)
 	}
 	return Message{ID: "msg_" + digest(identity), Fields: f}, nil
 }
 
-// An authenticated window prevents an arbitrary backfill from advancing a phone's watermark.
-// window overlaps the previous successful end by two hours and advances by at most one day.
+// Read the indexed maximum non-future date, including the boundary on retries.
 func (s *store) window(ctx context.Context, now time.Time) (window, error) {
-	var state checkpoint
-	if err := s.db.WithContext(ctx).Where("id = 1").Find(&state).Error; err != nil {
+	end := now.UTC().Truncate(time.Microsecond)
+	var latest Message
+	err := s.db.WithContext(ctx).Select("date").Where("date <= ?", end).
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "date"}, Desc: true}).Limit(1).Find(&latest).Error
+	if err != nil {
 		return window{}, err
 	}
-	end := now.UTC().Truncate(time.Second)
-	from := end.Add(-24 * time.Hour)
-	if !state.Through.IsZero() {
-		from = state.Through.Add(-2 * time.Hour)
-		end = minTime(end, state.Through.Add(24*time.Hour))
+	from := time.Unix(0, 0).UTC()
+	if latest.Date != nil {
+		from = latest.Date.UTC()
 	}
-	raw := strconv.FormatInt(from.Unix(), 10) + "." + strconv.FormatInt(end.Unix(), 10)
+	raw := "us." + strconv.FormatInt(from.UnixMicro(), 10) + "." + strconv.FormatInt(end.UnixMicro(), 10)
 	return window{from, end, raw + "." + s.sign(raw)}, nil
-}
-
-func minTime(a, b time.Time) time.Time {
-	if b.Before(a) {
-		return b
-	}
-	return a
 }
 
 // sign prevents a caller from changing a returned date range before upload.
@@ -161,6 +185,12 @@ func (s *store) bounds(token string) (window, error) {
 		return window{}, nil
 	}
 	parts := strings.Split(token, ".")
+	if len(parts) == 4 && parts[0] == "us" && hmac.Equal([]byte(parts[3]), []byte(s.sign(strings.Join(parts[:3], ".")))) {
+		start, _ := strconv.ParseInt(parts[1], 10, 64)
+		end, _ := strconv.ParseInt(parts[2], 10, 64)
+		return window{time.UnixMicro(start).UTC(), time.UnixMicro(end).UTC(), token}, nil
+	}
+	// Accept in-flight second-resolution uploads during a rolling upgrade.
 	if len(parts) != 3 || !hmac.Equal([]byte(parts[2]), []byte(s.sign(parts[0]+"."+parts[1]))) {
 		return window{}, errInvalid
 	}
@@ -169,63 +199,134 @@ func (s *store) bounds(token string) (window, error) {
 	return window{time.Unix(start, 0).UTC(), time.Unix(end, 0).UTC(), token}, nil
 }
 
-// parseBatch validates every item before writes. Older signed-window uploads may count empty-body
-// attachment rows, which are skipped after their dates are checked.
-func parseBatch(raw []byte, w window) ([]Message, error) {
-	if !utf8.Valid(raw) {
-		return nil, errInvalid
+// Only server-defined categories and one-based item positions cross the trust boundary.
+func invalid(reason string, index int) error {
+	if index > 0 {
+		return fmt.Errorf("%w: %s item=%d", errInvalid, reason, index)
 	}
-	var b batch
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	return fmt.Errorf("%w: %s", errInvalid, reason)
+}
+
+func decodeStrict(data []byte, target any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Window != w.Token {
-		return nil, errInvalid
+	if err := dec.Decode(target); err != nil {
+		return err
 	}
-	// Shortcuts may omit an empty Combined Text variable. Only an explicit zero
-	// count on an authenticated scan can acknowledge that empty result.
-	if w.Token != "" && b.Count == "0" && b.Records == nil && b.Messages == nil {
-		b.Messages = []Fields{}
+	if dec.Decode(new(any)) != io.EOF {
+		return errInvalid
+	}
+	return nil
+}
+
+type wireBatch struct {
+	Window     string
+	Messages   []json.RawMessage
+	Records    *string
+	Count      json.RawMessage
+	End, Total string
+}
+
+func readBatch(raw []byte) (wireBatch, error) {
+	var b wireBatch
+	if !utf8.Valid(raw) {
+		return b, invalid("utf8", 0)
+	}
+	if !json.Valid(raw) {
+		return b, invalid("envelope_json", 0)
+	}
+	if decodeStrict(raw, &b) != nil {
+		return b, invalid("envelope_fields", 0)
+	}
+	return b, nil
+}
+
+func (b *wireBatch) rows(w window) ([]Message, error) {
+	count := string(b.Count)
+	if strings.HasPrefix(count, `"`) {
+		var value string
+		_ = json.Unmarshal(b.Count, &value)
+		count = value
+	}
+	if w.Token != "" && count == "0" && b.Records == nil && b.Messages == nil {
+		b.Messages = []json.RawMessage{}
 	}
 	if (b.Records == nil) == (b.Messages == nil) {
-		return nil, errInvalid
+		return nil, invalid("expected_records_or_messages", 0)
 	}
 	if b.Records != nil {
-		// Shortcuts converts each Dictionary to JSON text. The JSON may span lines.
 		rows := json.NewDecoder(strings.NewReader(*b.Records))
-		rows.DisallowUnknownFields()
 		for {
-			var f Fields
-			err := rows.Decode(&f)
+			var record json.RawMessage
+			err := rows.Decode(&record)
 			if err == io.EOF {
 				break
 			}
-			if err != nil || len(b.Messages) >= maxRows {
-				return nil, errInvalid
+			if err != nil {
+				return nil, invalid("record_json", len(b.Messages)+1)
 			}
-			b.Messages = append(b.Messages, f)
-		}
-		if b.Count != strconv.Itoa(len(b.Messages)) {
-			return nil, errInvalid
+			if len(b.Messages) >= maxRows {
+				return nil, invalid("row_limit", 0)
+			}
+			b.Messages = append(b.Messages, record)
 		}
 	}
-	if len(b.Messages) > maxRows || (b.Count != "" && b.Count != strconv.Itoa(len(b.Messages))) {
-		return nil, errInvalid
+	n := len(b.Messages)
+	if n > maxRows {
+		return nil, invalid("row_limit", 0)
 	}
-	result := make([]Message, 0, len(b.Messages))
-	for _, f := range b.Messages {
-		if w.Token != "" {
-			if f.Date == nil || f.Date.Before(w.From) || f.Date.After(w.Until) {
-				return nil, errInvalid
+	if (b.Records != nil || b.Count != nil) && count != strconv.Itoa(n) {
+		return nil, invalid("count_mismatch", 0)
+	}
+	result := make([]Message, 0, n)
+	for i, data := range b.Messages {
+		var f Fields
+		// Shadow only date so an empty Text value never reaches time.Time.UnmarshalJSON.
+		item := struct {
+			*Fields
+			Date       *string         `json:"date"`
+			Properties json.RawMessage `json:"properties"`
+		}{Fields: &f}
+		if data[0] != '{' {
+			return nil, invalid("record_object", i+1)
+		}
+		if err := decodeStrict(data, &item); err != nil {
+			var fieldErr *json.UnmarshalTypeError
+			if errors.As(err, &fieldErr) {
+				switch strings.ToLower(fieldErr.Field) {
+				case "date", "body", "conversation_id", "sender", "source_id", "direction", "service":
+					return nil, invalid("field_type_"+strings.ToLower(fieldErr.Field), i+1)
+				}
 			}
-			// An older Shortcut counted attachment-only rows on the wire. They
-			// carry no stable identity, so omit them after checking the window.
-			if f.Body == "" && f.SourceID == "" {
-				continue
+			return nil, invalid("record_fields", i+1)
+		}
+		if len(item.Properties) > 0 {
+			props, err := metadata(item.Properties)
+			if err != nil {
+				var flag invalidFlag
+				if errors.As(err, &flag) {
+					return nil, invalid(flag.Error(), i+1)
+				}
+				return nil, invalid("properties", i+1)
 			}
+			f.Properties = props
+		}
+		if item.Date != nil && *item.Date != "" {
+			date, err := time.Parse(time.RFC3339Nano, *item.Date)
+			if err != nil {
+				return nil, invalid("date_format", i+1)
+			}
+			f.Date = &date
+		}
+		if w.Token != "" && f.Date != nil && (f.Date.Before(w.From) || f.Date.After(w.Until)) {
+			return nil, invalid("date_outside_window", i+1)
 		}
 		row, err := normalize(f)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, errIdentity) && (w.Token != "" || b.Records != nil) {
+				continue
+			}
+			return nil, invalid(err.Error(), i+1)
 		}
 		result = append(result, row)
 	}
@@ -234,19 +335,31 @@ func parseBatch(raw []byte, w window) ([]Message, error) {
 
 var errConflict = errors.New("request id reused")
 
+func (r *receipt) measure(rows []Message) {
+	for _, row := range rows {
+		if row.Date == nil {
+			r.MissingDate++
+		}
+		if row.Body == "" {
+			r.MissingBody++
+		}
+	}
+}
+
 // save commits new rows, any event jobs, the receipt and the live checkpoint atomically.
 func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt, error) {
-	var envelope struct {
-		Window string `json:"window"`
+	if len(requestID) > 128 {
+		return receipt{}, invalid("idempotency_key_length", 0)
 	}
-	if json.Unmarshal(raw, &envelope) != nil || len(requestID) > 128 {
-		return receipt{}, errInvalid
-	}
-	w, err := s.bounds(envelope.Window)
+	envelope, err := readBatch(raw)
 	if err != nil {
 		return receipt{}, err
 	}
-	rows, err := parseBatch(raw, w)
+	w, err := s.bounds(envelope.Window)
+	if err != nil {
+		return receipt{}, invalid("window_signature", 0)
+	}
+	rows, err := envelope.rows(w)
 	if err != nil {
 		return receipt{}, err
 	}
@@ -255,7 +368,9 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 	if requestID != "" {
 		key = "request:" + digest([]byte(requestID))
 	}
-	result := receipt{Key: key, Digest: hash, Received: len(rows)}
+	result := receipt{Key: key, Digest: hash, Received: len(rows), Parsed: len(envelope.Messages), Ignored: len(envelope.Messages) - len(rows)}
+	result.measure(rows)
+	slog.Info("batch validated", "missing_body", result.MissingBody, "missing_date", result.MissingDate, "parsed", result.Parsed, "accepted", result.Received, "ignored", result.Ignored)
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Lock the timeline so concurrent bootstrap uploads agree on the baseline.
 		var state checkpoint
@@ -267,32 +382,56 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 			return err
 		}
 		if prior.Key != "" {
+			slog.Info("ingest replay", "replayed", true)
 			if prior.Digest != hash {
 				return errConflict
 			}
 			result = prior
 			return nil
 		}
-		var inserted []Message
-		for _, row := range rows {
-			insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-			if insert.Error != nil {
-				return insert.Error
+		notify := s.events != nil && w.Token != "" && !state.Through.IsZero() && w.From.After(time.Unix(0, 0))
+		commit := func(items []Message) error {
+			if err := resolveReimports(tx, items); err != nil {
+				return err
 			}
-			if insert.RowsAffected == 0 {
-				continue
+			var added []Message
+			for _, row := range items {
+				insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+				if insert.Error != nil {
+					return insert.Error
+				}
+				if insert.RowsAffected > 0 {
+					added = append(added, row)
+				}
 			}
-			inserted = append(inserted, row)
+			result.Inserted += len(added)
+			if notify && len(added) > 0 {
+				return s.events.enqueue(tx, added, time.Now().UTC())
+			}
+			return nil
 		}
-		result.Inserted = len(inserted)
-		if s.events != nil && w.Token != "" && !state.Through.IsZero() && len(inserted) > 0 {
-			if err := s.events.enqueue(tx, inserted, time.Now().UTC()); err != nil {
+		if envelope.End != "" || envelope.Total != "" {
+			if w.Token == "" {
+				return invalid("page_window", 0)
+			}
+			end, err := strconv.Atoi(envelope.End)
+			total, totalErr := strconv.Atoi(envelope.Total)
+			if err != nil || totalErr != nil || end < result.Parsed || end > total || result.Parsed == 0 {
+				return invalid("page_bounds", 0)
+			}
+			result.Pending = end < total
+			if err := stage(tx, w.Token, rows, end, total, &result, commit); err != nil {
 				return err
 			}
 		}
-		if w.Until.After(state.Through) {
-			if err := tx.Model(&state).Update("through", w.Until).Error; err != nil {
+		if !result.Pending {
+			if err := commit(rows); err != nil {
 				return err
+			}
+			if w.Token != "" && result.Inserted > 0 && state.Through.IsZero() {
+				if err := tx.Model(&state).Update("through", w.Until).Error; err != nil {
+					return err
+				}
 			}
 		}
 		return tx.Create(&result).Error
@@ -302,23 +441,39 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 
 // ingest never logs or echoes message content. A success acknowledges committed state.
 func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
+	slog.Info("ingest arrived")
+	reject := func(status int, reason string) {
+		slog.Warn("ingest rejected", "status", status, "reason", reason)
+		http.Error(w, reason, status)
+	}
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if media != "application/json" {
-		http.Error(w, "expected JSON", 415)
+		reject(415, "expected JSON")
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 	if err != nil {
-		http.Error(w, "batch too large", 413)
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			reject(413, "batch too large")
+		} else {
+			reject(400, "body_read_failed")
+		}
 		return
 	}
 	result, err := s.save(r.Context(), raw, r.Header.Get("Idempotency-Key"))
 	switch {
 	case errors.Is(err, errConflict):
-		http.Error(w, "idempotency conflict", 409)
+		reject(409, "idempotency conflict")
 	case errors.Is(err, errInvalid):
-		http.Error(w, "invalid batch", 400)
+		reject(400, err.Error())
+	case err != nil:
+		reject(503, "storage unavailable")
 	default:
-		respond(w, result, err)
+		if !result.Pending {
+			slog.Info("batch committed", "duplicates", result.Received-result.Inserted)
+		}
+		slog.Info("ingest result", "status", 200, "parsed", result.Parsed, "ignored", result.Ignored, "missing_body", result.MissingBody, "missing_date", result.MissingDate, "received", result.Received, "inserted", result.Inserted, "pending", result.Pending)
+		respond(w, result, nil)
 	}
 }
