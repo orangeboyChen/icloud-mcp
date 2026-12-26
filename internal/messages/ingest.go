@@ -31,8 +31,9 @@ var errInvalid = errors.New("invalid batch")
 // One timeline per deployment. The Shortcut has no reliable per-device identifier.
 // Message stores the first accepted fields for a stable message ID. Overlap does not overwrite a row.
 type Message struct {
-	Peer string `json:"peer,omitempty" gorm:"-" jsonschema:"Direct conversation handle when available. Does not establish authorship."`
-	ID   string `gorm:"primaryKey" json:"id"`
+	BatchID int64  `gorm:"index" json:"batch_id,omitempty"`
+	Peer    string `json:"peer,omitempty" gorm:"-" jsonschema:"Direct conversation handle when available. Does not establish authorship."`
+	ID      string `gorm:"primaryKey" json:"id"`
 	// ReimportID records the current fallback digest for messages whose published
 	// primary key predates rename-safe grouping. Keep existing MCP and event IDs.
 	ReimportID string `gorm:"index" json:"-"`
@@ -53,6 +54,7 @@ type Fields struct {
 
 // The singleton serializes imports. Through is only a legacy-compatible event baseline marker.
 type checkpoint struct {
+	LastBatch       int64
 	GroupingVersion int
 	ID              int `gorm:"primaryKey;autoIncrement:false"`
 	Through         time.Time
@@ -77,6 +79,7 @@ type batch struct {
 
 // receipt binds an idempotency key to a payload digest and the original result counts.
 type receipt struct {
+	BatchID     int64     `json:"batch_id,omitempty"`
 	Key         string    `gorm:"primaryKey" json:"-"`
 	Digest      string    `json:"-"`
 	Received    int       `json:"received"`
@@ -389,6 +392,9 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 			result = prior
 			return nil
 		}
+		// The checkpoint lock orders commits across scans. A staged page never
+		// publishes this number and a replay returns its saved receipt above.
+		nextBatch := state.LastBatch + 1
 		notify := s.events != nil && w.Token != "" && !state.Through.IsZero() && w.From.After(time.Unix(0, 0))
 		commit := func(items []Message) error {
 			if err := resolveReimports(tx, items); err != nil {
@@ -401,6 +407,7 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 			}
 			var added []Message
 			for _, row := range items {
+				row.BatchID = nextBatch
 				insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
 				if insert.Error != nil {
 					return insert.Error
@@ -433,10 +440,13 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 			if err := commit(rows); err != nil {
 				return err
 			}
+			result.BatchID = nextBatch
+			state.LastBatch = nextBatch
 			if w.Token != "" && result.Inserted > 0 && state.Through.IsZero() {
-				if err := tx.Model(&state).Update("through", w.Until).Error; err != nil {
-					return err
-				}
+				state.Through = w.Until
+			}
+			if err := tx.Model(&state).Select("LastBatch", "Through").Updates(&state).Error; err != nil {
+				return err
 			}
 		}
 		return tx.Create(&result).Error

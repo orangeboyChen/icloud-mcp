@@ -31,6 +31,20 @@ curl -fsS http://127.0.0.1:8080/mcp \
 
 The response counts parsed items, ignored items without sufficient identity, accepted observations (received), missing bodies and dates among accepted rows, and inserts. An identical retry returns the original receipt. Inspect `result.structuredContent.messages` in MCP. The unauthenticated liveness check is `GET /healthz` (204).
 
+### Which messages did this sync add?
+
+A successful final POST returns a numeric `batch_id` alongside `inserted`. A staged page has no batch number. The final number covers every page committed together. Older Shortcuts can continue to parse the numeric receipt. The ingest credential receives only counters and a batch number. Reading the actual messages requires the independent MCP credential.
+
+With `list_messages`, use these arguments for the last committed import:
+
+```json
+{"batch_id":"latest","limit":25}
+```
+
+The page returns the resolved `batch_id` as a decimal string, including when the scan inserted zero rows. Use that string with `next_offset` as the next `offset` to keep reading the same batch during concurrent imports. For example, if the receipt says `"batch_id":42`, use `{"batch_id":"42","offset":25}`. Each row belongs only to its first successful insert. A replay returns the saved receipt without moving `latest`. A distinct completed import with only duplicates or zero records becomes an empty latest batch. Imports before this feature have no recoverable membership. Until the first new commit, `latest` returns an empty list without a batch number.
+
+Both `list_messages` and `search_messages` accept `ids`, an array of 1 to 100 stable message IDs from prior results or callbacks. IDs are matched as a set and combined with other filters by intersection. Missing IDs yield no rows. Normal date ordering and pagination still apply. Results reflect insertion membership regardless of the message timestamp. A batch can contain historical messages or sent messages. Neither filter starts a subscription.
+
 ## Connect an iPhone
 
 Follow the [Shortcut guide](shortcuts/README.md) to build or import the placeholder template, check the exported fields and configure personal automations. The phone initiates every upload. A half-hour cadence requires device automations. A notification can reach your callback after the next committed import. If a run is missed, the server asks for the missing range on the next run.
@@ -68,7 +82,7 @@ Logs report readiness, requested bounds, validation categories, item positions, 
 
 For conversations the importer prefers an explicit ID, a native conversation GUID or a projected Messages group identifier or single peer handle. If only participants are available, changing the group title preserves the local key. Two groups with identical participants may coincide without a native identifier. Review the [grouping and upgrade behavior](shortcuts/README.md#dates-and-conversations-on-the-phone) before relying on a derived ID.
 
-Each message is first-write-wins. A source ID, when supplied, must be unique across the timeline. The fallback ID hashes the normalized timestamp (UTC, microseconds), body and other exported fields. For dated messages without text or a source ID, the fallback also includes available attachment, audio, custom attachment, link and location metadata, even with a known peer. Read flags and recipient lists do not affect the ID. Equal observations collapse across overlapping scans. Two identical records with identical metadata are indistinguishable. A change to contact rendering or content can produce a new ID. Use one consistent exporter per timeline. Optional `Idempotency-Key` (up to 128 bytes) binds a request to its raw payload. Reusing it with different bytes returns 409. Without the header, the body digest identifies the receipt. Receipts contain digests and counts. The transaction commits messages, delivery jobs, receipt and checkpoint together.
+Each message is first-write-wins. A source ID, when supplied, must be unique across the timeline. The fallback ID hashes the normalized timestamp (UTC, microseconds), body and other exported fields. For dated messages without text or a source ID, the fallback also includes available attachment, audio, custom attachment, link and location metadata, even with a known peer. Read flags and recipient lists do not affect the ID. Equal observations collapse across overlapping scans. Two identical records with identical metadata are indistinguishable. A change to contact rendering or content can produce a new ID. Use one consistent exporter per timeline. Optional `Idempotency-Key` (up to 128 bytes) binds a request to its raw payload. Reusing it with different bytes returns 409. Without the header, the body digest identifies the receipt. Stored receipts contain digests, counts and a batch number for completed imports. The transaction commits messages, delivery jobs, receipt and checkpoint together.
 
 ## Read-only tools
 
