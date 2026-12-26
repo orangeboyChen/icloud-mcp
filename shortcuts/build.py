@@ -171,13 +171,116 @@ def build():
                        WFReplaceTextCaseSensitive=True)
         return output(clean, "Updated Text")
 
-    def adjust(date, amount, operation="Add"):
-        # Adjust Date defaults to Add. The operation key must be explicit.
-        # WFQuantityFieldValue nests the variable itself, not a token attachment.
-        adjusted = action("adjustdate", WFDate=text(date), WFAdjustOperation=operation,
-                          WFDuration={"WFSerializationType": "WFQuantityFieldValue",
-                                      "Value": {"Unit": "sec", "Magnitude": amount}})
-        return output(adjusted, "Adjusted Date")
+    def calendar_shift(label, date):
+        # iOS can import generated Adjust Date quantities as zero. Use the
+        # same calendar components as the offline week query instead.
+        stamp = output(action("gettext", WFTextActionText=text(iso(date))), "Text")
+        pattern = (r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+                   r"(Z|[+-][0-9]{2}:[0-9]{2})\z")
+
+        def extract(group):
+            node = action("text.replace", WFInput=text(stamp), WFReplaceTextFind=pattern,
+                          WFReplaceTextReplace=f"${group}", WFReplaceTextRegularExpression=True,
+                          WFReplaceTextCaseSensitive=True)
+            return output(node, "Updated Text")
+
+        fields = ("Year", "Month", "Day", "Hour", "Minute", "Second")
+        for index, name in enumerate(fields, 1):
+            assign(name, output(action("number", WFNumberActionNumber=text(extract(index))), "Number"))
+        zone = extract(7)
+
+        def equal(name, n, key):
+            return condition(label + "-" + key, variable(name), 4, WFNumberValue=n)
+
+        def change(name, n):
+            assign(name, math(variable(name), "+" if n > 0 else "-", abs(n)))
+
+        def month_length():
+            assign("MonthDays", number_value(31))
+            for month in (4, 6, 9, 11):
+                short = equal("Month", month, f"short-{month}")
+                assign("MonthDays", number_value(30))
+                close(short)
+            feb = equal("Month", 2, "february")
+            assign("MonthDays", number_value(28))
+            leap_year = r"\A(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)\z"
+            leap = require_one(label + "-leap", matches(text(decimal(variable("Year"))), leap_year))
+            assign("MonthDays", number_value(29))
+            close(leap)
+            close(feb)
+
+        if label == "week":
+            change("Day", -7)
+            same = positive(label + "-same-month", variable("Day"))
+            action("nothing")
+            action("conditional", GroupingIdentifier=same, WFControlFlowMode=1)
+            change("Month", -1)
+            january = equal("Month", 0, "january")
+            assign("Month", number_value(12))
+            change("Year", -1)
+            close(january)
+            month_length()
+            assign("Day", math(variable("Day"), "+", variable("MonthDays")))
+            close(same)
+        else:
+            if label == "ceil":
+                change("Second", 1)
+            else:
+                for ms, field_name in ((86400000, "Day"), (3600000, "Hour"), (60000, "Minute"), (1000, "Second")):
+                    chosen = equal("Step", ms, field_name)
+                    change(field_name, 1)
+                    close(chosen)
+                half = equal("Step", 500, "half")
+                mod = action("math", WFInput=attachment(micros(date)), WFMathOperation="…",
+                             WFScientificMathOperation="Modulus", WFScientificMathOperand=1000000)
+                whole = condition(label + "-whole", output(mod, "Calculation Result"), 4, WFNumberValue=0)
+                # Date parses ISO text at whole seconds. Only the dense
+                # midpoint needs a fractional native anchor. Verify its
+                # offset against the step before allowing a Find.
+                anchor = text("1970-01-01T00:00:00.500Z")
+                anchor["WFPreprocessedDate"] = datetime(1970, 1, 1, 0, 0, 0, 500000)
+                base = action("date", WFDateActionMode="Specified Date", WFDateActionDate=anchor)
+                shifted = action("adjustdate", WFDate=text(output(base, "Date")), WFAdjustOperation="Add",
+                                 WFDuration={"WFSerializationType": "WFQuantityFieldValue",
+                                             "Value": {"Unit": "sec", "Magnitude": seconds(origin, date)}})
+                assign("Midpoint", output(shifted, "Adjusted Date"))
+                action("conditional", GroupingIdentifier=whole, WFControlFlowMode=1)
+                change("Second", 1)
+                close(whole)
+                close(half)
+            for unit, limit, parent in (("Second", 60, "Minute"), ("Minute", 60, "Hour"), ("Hour", 24, "Day")):
+                carry = equal(unit, limit, "carry-" + unit)
+                assign(unit, number_value(0))
+                change(parent, 1)
+                close(carry)
+            month_length()
+            overflow = positive(label + "-overflow", math(variable("Day"), "-", variable("MonthDays")))
+            assign("Day", number_value(1))
+            change("Month", 1)
+            december = equal("Month", 13, "december")
+            assign("Month", number_value(1))
+            change("Year", 1)
+            close(december)
+            close(overflow)
+
+        def padded(name):
+            node = action("text.replace", WFInput=text("0", variable(name)), WFReplaceTextFind=r"\A.*([0-9]{2})\z",
+                          WFReplaceTextReplace="$1", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+            return output(node, "Updated Text")
+
+        wire = text(decimal(variable("Year")), "-", padded("Month"), "-", padded("Day"), "T",
+                    padded("Hour"), ":", padded("Minute"), ":", padded("Second"), zone)
+        parsed = action("date", WFDateActionMode="Specified Date", WFDateActionDate=wire)
+        result = output(parsed, "Date")
+        if label == "advance":
+            assign("Candidate", result)
+            midpoint = equal("Step", 500, "use-midpoint")
+            first_half = condition(label + "-first-half", output(mod, "Calculation Result"), 4, WFNumberValue=0)
+            assign("Candidate", variable("Midpoint"))
+            close(first_half)
+            close(midpoint)
+            return variable("Candidate")
+        return result
 
     def seconds(lower, upper):
         span = action("gettimebetweendates", WFTimeUntilFromDate=text(lower),
@@ -280,13 +383,13 @@ def build():
     end_ticks = math(micros(floor_end), "+", end_fraction)
     assign("Stop", floor_end)
     partial = condition("partial-end", end_fraction, 2, WFNumberValue=0)
-    assign("Stop", adjust(floor_end, 1))
+    assign("Stop", calendar_shift("ceil", floor_end))
     close(partial)
     until = variable("Stop")
     sentinel = action("gettext", WFTextActionText=text(read_window("from")))
     epoch = condition("bootstrap", output(sentinel, "Text"), 4, WFConditionalActionString="1970-01-01T00:00:00Z")
     # First sync is constructed, never inferred from elapsed-time rounding.
-    assign("Lower", adjust(floor_end, 604800, "Subtract"))
+    assign("Lower", calendar_shift("week", floor_end))
     assign("Bootstrap", number_value(1))
     assign("Span", number_value(604800))
     # Plan the week independently of the native duration conversion.
@@ -329,22 +432,11 @@ def build():
     fail("cursor and remaining span disagree")
     close(consistent)
     steps = (86400, 3600, 60, 1, 0.5)
-    reset("Candidate")
     for level, duration in enumerate(steps):
         choose = condition(f"step-{level}", variable("Level"), 4, WFNumberValue=level)
         assign("Step", number_value(int(duration * 1000)))
-        if level == len(steps) - 1:
-            # Adjust Date truncates 0.5 sec to zero. Translate an immutable
-            # half-second Date by a whole number of seconds instead. If a
-            # client discards that precision the progress/cap guards abort.
-            anchor = text("1970-01-01T00:00:00.500Z")
-            anchor["WFPreprocessedDate"] = datetime(1970, 1, 1, 0, 0, 0, 500000)
-            half = action("date", WFDateActionMode="Specified Date", WFDateActionDate=anchor)
-            offset = seconds(origin, lower)
-            assign("Candidate", adjust(output(half, "Date"), offset))
-        else:
-            assign("Candidate", adjust(lower, duration))
         close(choose)
+    calendar_shift("advance", lower)
 
     # Save the arithmetic result once, before either branch mutates the
     # range. The same immutable token owns the edge and selects the final POST.
@@ -364,6 +456,10 @@ def build():
     # querying. A stale Date must never consume hundreds of identical searches.
     progress_gate = positive("nonfinal-check", after)
     actual_step = math(micros(upper), "-", micros(lower))
+    moving = positive("moving", actual_step)
+    action("conditional", GroupingIdentifier=moving, WFControlFlowMode=1)
+    fail("date did not advance by step")
+    close(moving)
     delta = math(actual_step, "-", step_ticks)
     exact = condition("expected-step", output(action("number", WFNumberActionNumber=attachment(delta)), "Number"),
                       4, WFNumberValue=0)

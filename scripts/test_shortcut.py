@@ -248,14 +248,23 @@ class ShortcutTest(unittest.TestCase):
         graph = deepcopy(self.actions)
         for node in graph:
             p = node["WFWorkflowActionParameters"]
-            duration = p.get("WFDuration", {}).get("Value", {})
-            if duration.get("Magnitude") == 86400:
-                duration["Magnitude"] = 0
+            if p.get("WFNumberActionNumber") == 86400000:
+                p["WFNumberActionNumber"] = 0
         reports, queries = [], []
         self.assertEqual(simulate(graph, [], "OFF", reports, start="1970-01-01T00:00:00Z", searches=queries), [])
         self.assertEqual(queries, [])
         self.assertIn("Stage: date did not advance by step", reports[0])
         self.assertIn("Completed ranges: 0", reports[0])
+
+    def test_calendar_rollovers(self):
+        for end in ("2027-01-01", "2024-03-05", "2026-03-07", "2026-05-01", "2100-03-01"):
+            queries = []
+            until = end + "T07:58:00Z"
+            posts = simulate(self.actions, [], "OFF", [], start="1970-01-01T00:00:00Z", until=until, searches=queries)
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(len(queries), 7)
+            self.assertEqual(datetime.fromisoformat(queries[0][0]), datetime.fromisoformat(until) - timedelta(days=7))
+            self.assertEqual(queries[-1][1], until)
 
     def test_seven_day_bootstrap_and_incremental_windows(self):
         rows = [dict(fixture("78901", str(i)), date=date) for i, date in enumerate((
@@ -351,13 +360,8 @@ class ShortcutTest(unittest.TestCase):
         self.assertFalse(any("\u0e50" <= ch <= "\u0e59" for ch in str(self.template)))
         for kind, p in params:
             if kind == "adjustdate":
-                self.assertIn(p["WFAdjustOperation"], ["Add", "Subtract"])
-                self.assertEqual(p["WFDate"]["WFSerializationType"], "WFTextTokenString")
-                magnitude = p["WFDuration"]["Value"]["Magnitude"]
-                if isinstance(magnitude, dict):
-                    self.assertEqual(magnitude["Type"], "ActionOutput")
-                else:
-                    self.assertIsInstance(magnitude, int)
+                self.assertEqual(p["WFAdjustOperation"], "Add")
+                self.assertEqual(p["WFDuration"]["Value"]["Magnitude"]["Type"], "ActionOutput")
             if kind == "gettimebetweendates":
                 self.assertIn(p["WFTimeUntilUnit"], ("Seconds", "Total Time"))
                 for name in ("WFTimeUntilFromDate", "WFInput"):
@@ -560,11 +564,12 @@ def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00
 
     def resolve(ref):
         if ref["Type"] == "Variable":
-            return variables[ref["VariableName"]]
-        value = outputs[ref["OutputUUID"]]
-        if ref["OutputName"] == "Repeat Index":
+            value = variables[ref["VariableName"]]
+        else:
+            value = outputs[ref["OutputUUID"]]
+        if ref.get("OutputName") == "Repeat Index":
             return value[0]
-        if ref["OutputName"] == "Repeat Item":
+        if ref.get("OutputName") == "Repeat Item":
             value = value[1]
         for prop in ref.get("Aggrandizements", []):
             if "PropertyName" in prop:
@@ -637,15 +642,9 @@ def simulate(actions, messages, listed, reports=None, *, start="2026-01-01T00:00
                 lo, hi = map(datetime.fromisoformat, (lower, upper))
                 value = [row for row in messages if lo <= datetime.fromisoformat(row.get("date") or start) <= hi][:500]
             elif kind == "adjustdate":
-                date_input = datetime.fromisoformat(render(p["WFDate"]))
-                duration = p["WFDuration"]["Value"]
-                assert duration["Unit"] == "sec"
-                sign = {"Add": 1, "Subtract": -1}[p.get("WFAdjustOperation", "Add")]
-                magnitude = duration["Magnitude"]
-                if isinstance(magnitude, dict):
-                    magnitude = resolve(magnitude)
-                whole_seconds = int(magnitude)
-                value = (date_input + timedelta(seconds=sign*whole_seconds)).isoformat().replace("+00:00", "Z")
+                base = datetime.fromisoformat(render(p["WFDate"]))
+                offset = resolve(p["WFDuration"]["Value"]["Magnitude"])
+                value = (base + timedelta(seconds=int(offset))).isoformat().replace("+00:00", "Z")
             elif kind == "gettimebetweendates":
                 before = datetime.fromisoformat(render(p["WFTimeUntilFromDate"]))
                 after = datetime.fromisoformat(render(p["WFInput"]))
