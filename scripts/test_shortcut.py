@@ -536,7 +536,8 @@ class ShortcutTest(unittest.TestCase):
                 self.assertEqual((post["count"], post["end"], post["total"]),
                                  (str(len(records)), str(min(n, i*4+4)), str(n)))
                 for row in records:
-                    self.assertEqual(row["properties"], {"conversationURL": "sms://open?groupid=78901",
+                    self.assertEqual(row["properties"], {"datePrecision": "microseconds",
+                                                         "conversationURL": "sms://open?groupid=78901",
                                                          "conversation": {"conversationGUID": ""}, "service": "",
                                                          "GUID": "", "messageURL": "", "attachments": ""})
 

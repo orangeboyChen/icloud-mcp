@@ -394,6 +394,11 @@ func (s *store) save(ctx context.Context, raw []byte, requestID string) (receipt
 			if err := resolveReimports(tx, items); err != nil {
 				return err
 			}
+			if w.Token != "" && w.From.Nanosecond() == 0 && !w.From.Equal(time.Unix(0, 0)) {
+				if err := bindLegacySecond(tx, items, w.From); err != nil {
+					return err
+				}
+			}
 			var added []Message
 			for _, row := range items {
 				insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)

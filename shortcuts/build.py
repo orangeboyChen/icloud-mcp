@@ -613,6 +613,7 @@ def build():
         "body": text(output(body, "Text")),
         "sender": text(sender),
         "properties": dictionary({
+            "datePrecision": text("microseconds"),
             "conversationURL": text(output(normalized, "Text")),
             "conversation": dictionary({"conversationGUID": text(thread_guid)}),
             "service": text(service),

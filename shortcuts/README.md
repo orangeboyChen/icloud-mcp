@@ -65,6 +65,10 @@ Find Messages receives native Date variables. At a shared boundary, the earlier 
 
 Only the final complete interval can reach a POST. The repeat exits immediately after the upload path. A missing message date, reversed range, stationary cursor, saturated minimum interval or exhausted 512-search budget stops without even a zero receipt. A visible failure shows a fixed stage, attempts, span in seconds, step limit in milliseconds, last result size and local counts. A failure raised directly by an iOS action may stop execution before this display. Smaller silent caps, source omissions and date predicate behavior require device checks.
 
+### Whole-second upgrade overlap
+
+The template marks its time precision with `properties.datePrecision` set to `microseconds`, including at exact seconds. On a signed incremental scan starting at a whole second, the service compares eligible fallback IDs at that boundary with the previous exporter’s whole-second hash. It preserves the original public ID, timestamp and delivery history. One legacy row can claim only one precise digest. If several otherwise identical observations share a second, the exact match takes precedence within the page. Otherwise the first matching observation claims the old row in scan order. An old export cannot establish which indistinguishable occurrence was originally observed. Further distinct fractional times remain separate. A stable source ID always takes precedence. Signed boundaries are checked before any alias lookup.
+
 ## Wire format
 
 The Shortcut reads the inclusive dates from `GET /v1/messages/window`. The Date actions consume whole UTC seconds because the system parser can lose the zone on fractional input. The phone preserves the decimal suffix separately. It rounds the search lower bound down and the upper bound up for Find Messages only. After the unchanged direct-thread and number checks it compares the native message time in integer microseconds with the inclusive signed bounds before projecting Body. The timestamp sent uses those same microseconds. Rows earlier or later by one microsecond are excluded before counting or staging. The signed token stays unchanged.

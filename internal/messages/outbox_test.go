@@ -98,6 +98,92 @@ var _ = Describe("durable message callbacks", func() {
 			{SourceID: "out-" + id, Date: &date, Body: "private", Direction: "outgoing"},
 		}})
 	}
+	It("keeps one published fallback and delivery when upgrading a signed overlap", func(ctx SpecContext) {
+		seed(ctx)
+		second := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Second)
+		legacy := Fields{Date: &second, Body: "synthetic repeated text", Sender: "fixture"}
+		submit := func(bounds window, key string, rows ...Fields) receipt {
+			ack, err := s.save(ctx, []byte(encode(batch{Window: bounds.Token, Messages: rows})), key)
+			Expect(err).NotTo(HaveOccurred())
+			return ack
+		}
+		scan := func() window {
+			bounds, err := s.window(ctx, time.Now())
+			Expect(err).NotTo(HaveOccurred())
+			return bounds
+		}
+		Expect(submit(scan(), "legacy", legacy).Inserted).To(Equal(1))
+		original, err := normalize(legacy)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(count(&delivery{})).To(Equal(int64(1)))
+		overlap := scan()
+		Expect(overlap.From).To(BeTemporally("==", second))
+		precise := func(ms int) Fields {
+			f := legacy
+			f.Date = new(second.Add(time.Duration(ms) * time.Millisecond))
+			f.Properties = map[string]any{"datePrecision": "microseconds"}
+			return f
+		}
+		first := precise(250)
+		Expect(submit(overlap, "upgrade", first, first).Inserted).To(BeZero())
+		Expect(submit(overlap, "new-request", first).Inserted).To(BeZero())
+		Expect(count(&delivery{})).To(Equal(int64(1)))
+		saved, err := s.Get(ctx, original.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(saved.ID).To(Equal(original.ID))
+		other := precise(750)
+		different := precise(250)
+		different.Body = "different synthetic text"
+		Expect(submit(overlap, "another", first, other, different).Inserted).To(Equal(2))
+		Expect(submit(overlap, "retry", other, first, different).Inserted).To(BeZero())
+		Expect(count(&delivery{})).To(Equal(int64(3)))
+		Expect(send(h, "POST", ingestPath, ingestKey, encode(batch{Window: scan().Token, Messages: []Fields{first}})).Code).To(Equal(400))
+	})
+
+	It("reserves the old ID for an exact match and keeps a different fractional peer across pages", func(ctx SpecContext) {
+		seed(ctx)
+		t := time.Now().UTC().Truncate(time.Second).Add(-8 * time.Second)
+		old := Fields{Date: &t, Sender: "fixture", Body: "synthetic"}
+		legacy, err := s.save(ctx, []byte(encode(batch{Messages: []Fields{old}})), "previous")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(legacy.Inserted).To(Equal(1))
+		w, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		exact := old
+		exact.Properties = map[string]any{"datePrecision": "microseconds"}
+		peer := exact
+		peer.Date = new(t.Add(250 * time.Millisecond))
+		part := encode(batch{Window: w.Token, Messages: []Fields{peer, exact}, End: "2", Total: "3"})
+		pending, err := s.save(ctx, []byte(part), "head")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pending.Pending).To(BeTrue())
+		Expect(count(&delivery{})).To(BeZero())
+		last := encode(batch{Window: w.Token, Messages: []Fields{peer}, End: "3", Total: "3"})
+		committed, err := s.save(ctx, []byte(last), "tail")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(committed.Inserted).To(Equal(1))
+		Expect(count(&delivery{})).To(Equal(int64(1)))
+		Expect(count(&Message{})).To(Equal(int64(4)))
+	})
+
+	It("keeps precise whole seconds distinct from identical subsecond messages", func(ctx SpecContext) {
+		seed(ctx)
+		t := time.Now().UTC().Truncate(time.Second).Add(-time.Second * 10)
+		a := Fields{Date: &t, Sender: "fixture", Body: "same", Properties: map[string]any{"datePrecision": "microseconds"}}
+		w, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		first, err := s.save(ctx, []byte(encode(batch{Window: w.Token, Messages: []Fields{a}})), "exact")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(first.Inserted).To(Equal(1))
+		next, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		a.Date = new(t.Add(250 * time.Millisecond))
+		later, err := s.save(ctx, []byte(encode(batch{Window: next.Token, Messages: []Fields{a}})), "distinct")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(later.Inserted).To(Equal(1))
+		Expect(count(&delivery{})).To(Equal(int64(2)))
+	})
+
 	It("keeps the challenge, renewals and revocations bound to one credential", func(ctx SpecContext) {
 		reject = true
 		Expect(rpc(h, "events/subscribe", params).Error.Code).To(Equal(-32015))
