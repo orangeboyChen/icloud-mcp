@@ -144,7 +144,7 @@ class ShortcutTest(unittest.TestCase):
         posts = simulate(self.actions, rows, "OFF", reports)
         self.assertEqual(reports, ["Retrieved: 6\nSearches: 1\nSpan (s): 86400\nCompleted ranges: 1\nLast step limit (ms): 86400000\nLast result: 6\nChat ID: 1\nOutside number format: 1\n"
                                    "Multiple recipients: 1\nNot on allowed list: 1\n"
-                                   "Missing or conflicting metadata: 1\nTextless without stable ID: 0\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed"])
+                                   "Missing or conflicting metadata: 1\nTextless without stable ID: 0\nAccepted: 1\nLast page: count=1 end=1 total=1\nReceipt: committed\nInserted: 1"])
         self.assertEqual(posts, simulate(self.actions, rows, "OFF"))
         self.assertEqual(posts[0]["total"], "1")
         reports.clear()
@@ -339,7 +339,7 @@ class ShortcutTest(unittest.TestCase):
         first = fixture("78901", "synthetic-private")
         poison = dict(first, date="2026-01-02T00:00:01Z")
         for data, stage, options in (
-            ([first] + [poison] * 500, "date did not advance", {"until": "2026-01-02T00:00:02Z"}),
+            ([first] + [poison] * 500, "result cap at minimum step", {"until": "2026-01-02T00:00:02Z"}),
             ([dict(first, date="")], "missing message date", {}),
             ([], "reversed window", {"start": "2026-01-03T00:00:00Z"}),
             ([], "search budget", {"start": "2021-01-01T00:00:00Z"}),
@@ -383,7 +383,11 @@ class ShortcutTest(unittest.TestCase):
 
     def test_dense_consecutive_seconds(self):
         rows = [dict(fixture("78901", str(i)), date=f"2026-01-01T00:00:0{i//300}Z") for i in range(600)]
-        posts = simulate(self.actions, rows, "OFF")
+        queries = []
+        posts = simulate(self.actions, rows, "OFF", until="2026-01-03T00:00:00Z", searches=queries)
+        self.assertEqual(queries[5][0], queries[4][1])
+        self.assertEqual(datetime.fromisoformat(queries[5][1]), datetime.fromisoformat("2026-01-01T00:00:01Z"))
+        self.assertEqual(queries[-1][1], "2026-01-03T00:00:00Z")
         self.assertEqual(len(posts), 150)
         bodies = [json.loads(line)["body"] for post in posts for line in post["records"].splitlines()]
         self.assertEqual(bodies, [str(i) for i in range(600)])
@@ -410,6 +414,20 @@ class ShortcutTest(unittest.TestCase):
         reports = []
         self.assertEqual(simulate(self.actions, rows, "OFF", reports, digits="abcdefghij"), [])
         self.assertIn("invalid number", reports[0])
+
+    def test_inserted_and_batch_diagnostics(self):
+        rows = [fixture("78901", str(i)) for i in range(5)]
+        for data in (rows, []):
+            reports = []
+            def respond(sent):
+                ack = receipt(sent)
+                if not ack.get("pending"):
+                    ack.update(inserted=0, batch_id=42)
+                return ack
+            posts = simulate(self.actions, data, "OFF", reports, reply=respond)
+            self.assertEqual(len(posts), 2 if data else 1)
+            self.assertIn("Receipt: committed\nInserted: 0\nBatch ID: 42", reports[0])
+            self.assertNotIn("fixture", reports[0])
 
     def test_rejected_receipt_stops_posts(self):
         rows = [fixture("78901", "private fixture") for _ in range(14)]

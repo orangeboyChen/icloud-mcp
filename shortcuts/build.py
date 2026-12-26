@@ -643,7 +643,15 @@ def build():
     assign("Lower", upper)
     assign("Remaining", after)
     assign("Advanced", math(variable("Advanced"), "+", variable("Step")))
+    # ISO calendar fields have whole-second precision. Finish the second
+    # before widening from a midpoint to a daily step.
+    remainder = action("math", WFInput=attachment(edge_tick), WFMathOperation="…",
+                       WFScientificMathOperation="Modulus", WFScientificMathOperand=1000000)
+    at_half = condition("finish-second", output(remainder, "Calculation Result"), 4, WFNumberValue=500000)
+    assign("Level", number_value(len(steps) - 1))
+    action("conditional", GroupingIdentifier=at_half, WFControlFlowMode=1)
     assign("Level", zero)
+    close(at_half)
     action("conditional", GroupingIdentifier=advance, WFControlFlowMode=1)
     # Prove completion independently of the branch which selected Upper.
     # Even a bad numeric If must not turn one wide Find into a week of coverage.
@@ -701,8 +709,22 @@ def build():
         assign("Receipt", output(status, "Text"))
         action("conditional", GroupingIdentifier=pending, WFControlFlowMode=1)
         saved = require_one(label + "-committed", matches(data, committed))
-        status = action("gettext", WFTextActionText=text("committed"))
+        # Only display validated counters from a final receipt. Older
+        # servers return inserted without a batch number.
+        def counter(key):
+            node = action("text.replace", WFInput=text(response),
+                          WFReplaceTextFind=r'\A[\s\S]*"' + key + r'"\s*:\s*([0-9]+)[\s\S]*\z',
+                          WFReplaceTextReplace="$1", WFReplaceTextRegularExpression=True,
+                          WFReplaceTextCaseSensitive=True)
+            return output(node, "Updated Text")
+
+        inserted = counter("inserted")
+        status = action("gettext", WFTextActionText=text("committed\nInserted: ", inserted))
         assign("Receipt", output(status, "Text"))
+        numbered = require_one(label + "-numbered", matches(text(response), r'"batch_id"\s*:\s*[1-9][0-9]*\s*[,}]'))
+        status = action("gettext", WFTextActionText=text(variable("Receipt"), "\nBatch ID: ", counter("batch_id")))
+        assign("Receipt", output(status, "Text"))
+        close(numbered)
         action("conditional", GroupingIdentifier=saved, WFControlFlowMode=1)
         reset("Sending")
         error = matches(text(response), r"\Ainvalid batch: (?:page_bounds|page_sequence)\s*\z")
