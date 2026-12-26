@@ -2,6 +2,7 @@ package messages
 
 import (
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -94,6 +95,70 @@ func resolveReimports(tx *gorm.DB, rows []Message) error {
 	}
 	for i := range rows {
 		if id, ok := aliases[rows[i].ID]; ok {
+			rows[i].ID = id
+		}
+	}
+	return nil
+}
+
+// The previous phone exporter wrote only whole seconds. On the inclusive
+// overlap, bind each old fallback hash to at most one precise observation.
+// Preserve the published primary key and the original outbox entry. The
+// checkpoint lock serializes claims across pages, retries and other scans.
+func bindLegacySecond(tx *gorm.DB, rows []Message, from time.Time) error {
+	candidates := make(map[string]string)
+	var ids []string
+	for i := range rows {
+		row := &rows[i]
+		if row.Properties["datePrecision"] != "microseconds" || row.SourceID != "" ||
+			row.Date == nil || !row.Date.Truncate(time.Second).Equal(from) {
+			continue
+		}
+		coarse := row.Fields
+		coarse.Date = &from
+		old, err := normalize(coarse)
+		if err != nil {
+			return err
+		}
+		// A true whole-second match owns the old row even if it occurs
+		// after a fractional peer in the same page.
+		if _, seen := candidates[old.ID]; !seen {
+			ids = append(ids, old.ID)
+			candidates[old.ID] = row.ID
+		}
+		if row.Date.Equal(from) {
+			candidates[old.ID] = row.ID
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	// Do not hide an already published precise row on a later overlap.
+	lookup := make([]string, 0, 2*len(ids))
+	for _, id := range ids {
+		lookup = append(lookup, id, candidates[id])
+	}
+	var oldRows []Message
+	if err := tx.Select("id", "properties", "reimport_id").Where("id IN ? AND source_id = ?", lookup, "").Find(&oldRows).Error; err != nil {
+		return err
+	}
+	known := make(map[string]bool, len(oldRows))
+	for _, row := range oldRows {
+		known[row.ID] = true
+	}
+	claimed := make(map[string]string)
+	for _, old := range oldRows {
+		precise, eligible := candidates[old.ID]
+		if !eligible || old.ReimportID != "" || old.Properties["datePrecision"] == "microseconds" || (precise != old.ID && known[precise]) {
+			continue
+		}
+		if err := tx.Model(&old).Update("reimport_id", precise).Error; err != nil {
+			return err
+		}
+		claimed[precise] = old.ID
+	}
+	for i := range rows {
+		if id, ok := claimed[rows[i].ID]; ok {
 			rows[i].ID = id
 		}
 	}

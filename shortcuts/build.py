@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Produce a credential-free Shortcuts workflow for local signing on macOS."""
 import argparse
+from datetime import datetime
 from pathlib import Path
 import plistlib
 import uuid
@@ -110,13 +111,26 @@ def build():
     def read_window(key):
         return output(bounds, "Dictionary", {"Type": "WFDictionaryValueVariableAggrandizement", "DictionaryKey": key})
 
-    start, end = [action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(read_window(k)))
-                  for k in ("from", "until")]
+    # Only the two server UTC inputs cross a text boundary. The system date
+    # detector can discard the zone on six fractional digits. Normalize that
+    # wire suffix before parsing, never stringify an intermediate search date.
+    def window_date(key):
+        utc = action("text.replace", WFInput=text(read_window(key)), WFReplaceTextFind=r"\.[0-9]+Z\z",
+                     WFReplaceTextReplace="Z", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+        parsed = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(output(utc, "Updated Text")))
+        return output(parsed, "Date")
+
+
     def reset(name):
         empty = action("nothing")
         action("setvariable", WFVariableName=name, WFInput=attachment(output(empty, "Nothing")))
 
     def condition(label, ref, comparison, **params):
+        # Variables set in opposite branches do not carry a static type
+        # on every importer. A Number action fixes the comparison operand.
+        if ref["Type"] == "Variable":
+            concrete = action("number", WFNumberActionNumber=attachment(ref))
+            ref = output(concrete, "Number")
         uid = str(uuid.uuid5(NAMESPACE, label)).upper()
         action("conditional", GroupingIdentifier=uid, WFControlFlowMode=0, WFCondition=comparison,
                WFInput={"Type": "Variable", "Variable": attachment(ref)}, **params)
@@ -148,23 +162,145 @@ def build():
     def count_items(ref):
         return output(action("count", Input=attachment(ref), WFCountType="Items"), "Count")
 
-    # Snapshot counters as wire strings before URL actions. Shortcuts can
-    # render grouping separators when interpolating Count into a Text token.
     def decimal(ref):
-        # Only transform Count outputs, never timestamps, records or the window.
-        # Transliterate decimal digit sets before stripping numeric separators.
-        value = text(ref)
-        for digit in range(10):
-            glyphs = "".join(chr(zero + digit) for zero in (0x660, 0x6F0, 0x966, 0x9E6, 0xE50, 0xFF10))
-            step = action("text.replace", WFInput=value, WFReplaceTextFind="[" + glyphs + "]",
-                          WFReplaceTextReplace=str(digit), WFReplaceTextRegularExpression=True,
-                          WFReplaceTextCaseSensitive=True)
-            value = text(output(step, "Updated Text"))
-        clean = action("text.replace", WFInput=value,
-                       WFReplaceTextFind=r"(?<=[0-9])[,.'’\u066c\s\u2009\u202f](?=[0-9]{2,3}(?:[^0-9]|$))",
+        # Strip grouping only from Count tokens. The POST gate still demands
+        # ASCII integers, so unexpected locale output cannot change a cursor.
+        clean = action("text.replace", WFInput=text(ref),
+                       WFReplaceTextFind=r"(?<=[0-9])[,.'’\u066c\s](?=[0-9]{2,3}(?:[^0-9]|$))",
                        WFReplaceTextReplace="", WFReplaceTextRegularExpression=True,
                        WFReplaceTextCaseSensitive=True)
         return output(clean, "Updated Text")
+
+    def calendar_shift(label, date):
+        # iOS can import generated Adjust Date quantities as zero. Use the
+        # same calendar components as the offline week query instead.
+        stamp = output(action("gettext", WFTextActionText=text(iso(date))), "Text")
+        pattern = (r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+                   r"(Z|[+-][0-9]{2}:[0-9]{2})\z")
+
+        def extract(group):
+            node = action("text.replace", WFInput=text(stamp), WFReplaceTextFind=pattern,
+                          WFReplaceTextReplace=f"${group}", WFReplaceTextRegularExpression=True,
+                          WFReplaceTextCaseSensitive=True)
+            return output(node, "Updated Text")
+
+        fields = ("Year", "Month", "Day", "Hour", "Minute", "Second")
+        for index, name in enumerate(fields, 1):
+            assign(name, output(action("number", WFNumberActionNumber=text(extract(index))), "Number"))
+        zone = extract(7)
+
+        def equal(name, n, key):
+            return condition(label + "-" + key, variable(name), 4, WFNumberValue=n)
+
+        def change(name, n):
+            assign(name, math(variable(name), "+" if n > 0 else "-", abs(n)))
+
+        def month_length():
+            assign("MonthDays", number_value(31))
+            for month in (4, 6, 9, 11):
+                short = equal("Month", month, f"short-{month}")
+                assign("MonthDays", number_value(30))
+                close(short)
+            feb = equal("Month", 2, "february")
+            assign("MonthDays", number_value(28))
+            leap_year = r"\A(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)\z"
+            leap = require_one(label + "-leap", matches(text(decimal(variable("Year"))), leap_year))
+            assign("MonthDays", number_value(29))
+            close(leap)
+            close(feb)
+
+        if label == "week":
+            change("Day", -7)
+            same = positive(label + "-same-month", variable("Day"))
+            action("nothing")
+            action("conditional", GroupingIdentifier=same, WFControlFlowMode=1)
+            change("Month", -1)
+            january = equal("Month", 0, "january")
+            assign("Month", number_value(12))
+            change("Year", -1)
+            close(january)
+            month_length()
+            assign("Day", math(variable("Day"), "+", variable("MonthDays")))
+            close(same)
+        else:
+            if label == "ceil":
+                change("Second", 1)
+            else:
+                for ms, field_name in ((86400000, "Day"), (3600000, "Hour"), (60000, "Minute"), (1000, "Second")):
+                    chosen = equal("Step", ms, field_name)
+                    change(field_name, 1)
+                    close(chosen)
+                half = equal("Step", 500, "half")
+                mod = action("math", WFInput=attachment(micros(date)), WFMathOperation="…",
+                             WFScientificMathOperation="Modulus", WFScientificMathOperand=1000000)
+                whole = condition(label + "-whole", output(mod, "Calculation Result"), 4, WFNumberValue=0)
+                # Date parses ISO text at whole seconds. Only the dense
+                # midpoint needs a fractional native anchor. Verify its
+                # offset against the step before allowing a Find.
+                anchor = text("1970-01-01T00:00:00.500Z")
+                anchor["WFPreprocessedDate"] = datetime(1970, 1, 1, 0, 0, 0, 500000)
+                base = action("date", WFDateActionMode="Specified Date", WFDateActionDate=anchor)
+                shifted = action("adjustdate", WFDate=text(output(base, "Date")), WFAdjustOperation="Add",
+                                 WFDuration={"WFSerializationType": "WFQuantityFieldValue",
+                                             "Value": {"Unit": "sec", "Magnitude": seconds(origin, date)}})
+                assign("Midpoint", output(shifted, "Adjusted Date"))
+                action("conditional", GroupingIdentifier=whole, WFControlFlowMode=1)
+                change("Second", 1)
+                close(whole)
+                close(half)
+            for unit, limit, parent in (("Second", 60, "Minute"), ("Minute", 60, "Hour"), ("Hour", 24, "Day")):
+                carry = equal(unit, limit, "carry-" + unit)
+                assign(unit, number_value(0))
+                change(parent, 1)
+                close(carry)
+            month_length()
+            overflow = positive(label + "-overflow", math(variable("Day"), "-", variable("MonthDays")))
+            assign("Day", number_value(1))
+            change("Month", 1)
+            december = equal("Month", 13, "december")
+            assign("Month", number_value(1))
+            change("Year", 1)
+            close(december)
+            close(overflow)
+
+        def padded(name):
+            node = action("text.replace", WFInput=text("0", variable(name)), WFReplaceTextFind=r"\A.*([0-9]{2})\z",
+                          WFReplaceTextReplace="$1", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+            return output(node, "Updated Text")
+
+        wire = text(decimal(variable("Year")), "-", padded("Month"), "-", padded("Day"), "T",
+                    padded("Hour"), ":", padded("Minute"), ":", padded("Second"), zone)
+        parsed = action("date", WFDateActionMode="Specified Date", WFDateActionDate=wire)
+        result = output(parsed, "Date")
+        if label == "advance":
+            assign("Candidate", result)
+            midpoint = equal("Step", 500, "use-midpoint")
+            first_half = condition(label + "-first-half", output(mod, "Calculation Result"), 4, WFNumberValue=0)
+            assign("Candidate", variable("Midpoint"))
+            close(first_half)
+            close(midpoint)
+            return variable("Candidate")
+        return result
+
+    def seconds(lower, upper):
+        span = action("gettimebetweendates", WFTimeUntilFromDate=text(lower),
+                      WFInput=text(upper), WFTimeUntilUnit="Seconds")
+        return output(span, "Time Between Dates")
+
+    def number_value(n):
+        return output(action("number", WFNumberActionNumber=n), "Number")
+
+    def fail(stage):
+        action("showresult", Text=text(
+            "Incomplete search. No records sent.\nStage: ", stage,
+            "\nSearches: ", variable("Searches"), "\nSpan (s): ", variable("Span"),
+            "\nStep limit (ms): ", variable("Step"), "\nLast result: ", variable("Found"),
+            "\nCompleted ranges: ", count_items(variable("Ranges")),
+            "\nAdvanced (ms): ", variable("Advanced"),
+            "\nRetrieved: ", count_items(variable("Retrieved")),
+            "\nSelected: ", count_items(variable("Selected"))))
+        action("nothing")
+        action("exit")
 
     def iso(ref):
         return dict(ref, Aggrandizements=ref.get("Aggrandizements", []) + [{
@@ -172,40 +308,165 @@ def build():
             "WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True,
         }])
 
-    def split_date(ref):
-        # Use the same precision for split validation and boundary ownership.
-        # The exported message date remains the original ISO projection.
-        return dict(ref, Aggrandizements=ref.get("Aggrandizements", []) + [{
-            "Type": "WFDateFormatVariableAggrandizement",
-            "WFDateFormatStyle": "Custom", "WFDateFormat": "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
-            "WFDateFormatLocale": "en_US_POSIX",
-        }])
+    def math(left, op, right):
+        operand = attachment(right) if isinstance(right, dict) else right
+        node = action("math", WFInput=attachment(left), WFMathOperation=op, WFMathOperand=operand)
+        return output(node, "Calculation Result")
+
+    def positive(label, ref):
+        # Calculate can yield numbers or measurements. Give If a concrete
+        # Number token so its numeric comparison survives action import.
+        typed = action("number", WFNumberActionNumber=attachment(ref))
+        return condition(label, output(typed, "Number"), 2, WFNumberValue=0)
+
+    def micros(date):
+        # Seconds drops fractions. Total Time coerced to Number preserves the
+        # native NSDate interval. Round only after scaling to Postgres ticks.
+        interval = action("gettimebetweendates", WFTimeUntilFromDate=text(origin),
+                          WFInput=text(date), WFTimeUntilUnit="Total Time")
+        numeric = {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFNumberContentItem"}
+        raw = output(interval, "Time Between Dates", numeric)
+        scalar = action("number", WFNumberActionNumber=attachment(raw))
+        scaled = math(output(scalar, "Number"), "×", 1000000)
+        rounded = action("round", WFInput=attachment(scaled), WFRoundTo="Ones Place", WFRoundMode="Normal")
+        return output(rounded, "Rounded Number")
+
+    def fraction(key):
+        # Go's RFC3339Nano omits trailing zeroes. Pad on the right so .5,
+        # .500 and .500000 all have the same integer microsecond value.
+        raw = action("text.replace", WFInput=text(read_window(key)),
+                     WFReplaceTextFind=r"\A[^.\n]+(?:\.([0-9]{1,6}))?Z\z", WFReplaceTextReplace="$1",
+                     WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+        padded = action("text.replace", WFInput=text(output(raw, "Updated Text"), "000000"),
+                        WFReplaceTextFind=r"\A([0-9]{6})[0-9]*\z", WFReplaceTextReplace="$1",
+                        WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
+        six = output(padded, "Updated Text")
+        return output(action("number", WFNumberActionNumber=text(six)), "Number")
+
+    def wire_date(stamp, ticks):
+        # ISO 8601 in Shortcuts emits whole seconds. Restore all six places
+        # using the same ticks that passed the signed-window check.
+        mod = action("math", WFInput=attachment(ticks), WFMathOperation="…",
+                     WFScientificMathOperation="Modulus", WFScientificMathOperand=1000000)
+        padded = decimal(math(output(mod, "Calculation Result"), "+", 1000000))
+        digits = matches(text(padded), r"(?<=\A1)[0-9]{6}\z")
+        formatted = require_one("ascii-date", digits)
+        action("conditional", GroupingIdentifier=formatted, WFControlFlowMode=1)
+        fail("invalid timestamp precision")
+        close(formatted)
+        stamp_text = action("text.replace", WFInput=text(iso(stamp)),
+                            WFReplaceTextFind=r"(?:\.[0-9]+)?(?=Z\z|[+-][0-9]{2}:[0-9]{2}\z)",
+                            WFReplaceTextReplace=text(".", digits), WFReplaceTextRegularExpression=True,
+                            WFReplaceTextCaseSensitive=True)
+        return output(stamp_text, "Updated Text")
 
     # Explicit variables avoid implicit Repeat Results carrying rejected entities.
-    for bucket in ("Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "NoIdentity", "Selected"):
+    for bucket in ("Ranges", "Retrieved", "GroupID", "Format", "Multiple", "Unlisted", "Ambiguous", "NoIdentity", "Selected"):
         reset(bucket)
     selected = {"Type": "Variable", "VariableName": "Selected"}
-    # Never filter or send a saturated result. Narrow it at a real message
-    # timestamp and retry the left interval first, independent of sort direction.
+    # The signed token stays unchanged. Limit only an empty timeline.
     one = action("gettext", WFTextActionText=text("1"))
-    assign("Searching", output(one, "Text"))
-    reset("Complete")
-    reset("Boundary")
-    # Keep the original signed token. Only the epoch sentinel bootstraps
-    # from the last week. A real older checkpoint must retain the whole gap.
-    epoch = require_one("bootstrap", matches(text(read_window("from")), r"\A1970-01-01T00:00:00Z\z"))
-    week = action("adjustdate", WFDate=attachment(output(end, "Date")), WFAdjustDateAction="Subtract",
-                  WFDuration={"WFSerializationType": "WFQuantityFieldValue",
-                              "Value": {"Unit": "days", "Magnitude": 7}})
-    assign("Lower", output(week, "Adjusted Date"))
+    zero = number_value(0)
+    for name in ("Searches", "Span", "Step", "Found", "Level", "Advanced"):
+        assign(name, zero)
+    source = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text("1970-01-01T00:00:00Z"))
+    origin = output(source, "Date")
+    for k in ("from", "until"):
+        valid_wire = require_one("rfc3339-" + k, matches(text(read_window(k)),
+            r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z\z"))
+        action("conditional", GroupingIdentifier=valid_wire, WFControlFlowMode=1)
+        fail("invalid " + k + " field")
+        close(valid_wire)
+    start, until = window_date("from"), window_date("until")
+    end_fraction = fraction("until")
+    floor_end = until
+    end_ticks = math(micros(floor_end), "+", end_fraction)
+    assign("Stop", floor_end)
+    partial = condition("partial-end", end_fraction, 2, WFNumberValue=0)
+    assign("Stop", calendar_shift("ceil", floor_end))
+    close(partial)
+    until = variable("Stop")
+    sentinel = action("gettext", WFTextActionText=text(read_window("from")))
+    epoch = condition("bootstrap", output(sentinel, "Text"), 4, WFConditionalActionString="1970-01-01T00:00:00Z")
+    # First sync is constructed, never inferred from elapsed-time rounding.
+    assign("Lower", calendar_shift("week", floor_end))
+    assign("Bootstrap", number_value(1))
+    assign("Span", number_value(604800))
+    # Plan the week independently of the native duration conversion.
+    assign("Remaining", number_value(604800000000))
+    tail = positive("bootstrap-tail", end_fraction)
+    assign("Remaining", number_value(604801000000))
+    close(tail)
+    assign("FirstTick", math(end_ticks, "-", 604800000000))
     action("conditional", GroupingIdentifier=epoch, WFControlFlowMode=1)
-    assign("Lower", output(start, "Date"))
+    assign("Bootstrap", zero)
+    assign("Lower", start)
+    assign("Span", seconds(start, floor_end))
+    assign("FirstTick", math(micros(start), "+", fraction("from")))
+    reversed_range = positive("reversed", math(variable("FirstTick"), "-", end_ticks))
+    fail("reversed window")
+    close(reversed_range)
+    assign("Remaining", math(micros(variable("Stop")), "-", micros(start)))
     close(epoch)
-    assign("Upper", output(end, "Date"))
+    lower, upper = variable("Lower"), variable("Upper")
+    for label, bound in (("from", lower), ("until", until)):
+        present = require_one("valid-" + label, bound)
+        action("conditional", GroupingIdentifier=present, WFControlFlowMode=1)
+        fail("missing " + label + " bound")
+        close(present)
+    # Use integer microseconds for cursor decisions. Get Time Between Dates
+    # in Seconds is a duration token, not a portable If comparison operand.
+    # Wide bounds cover the whole-second Find predicate. Signed bounds
+    # (FirstTick / end_ticks) still govern what is serialized.
+    stop_tick = micros(until)
     scan = str(uuid.uuid5(NAMESPACE, "scan-ranges")).upper()
-    scan_loop = action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
-    active = condition("active", count_items(variable("Searching")), 4, WFNumberValue=1)
-    assign("Searches", output(scan_loop, "Repeat Index"))
+    reset("Attempts")
+    action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=0, WFRepeatCount=512)
+    # A previous Set Variable may have retained the prior cursor across
+    # Repeat. Verify coverage again before another Find or a final receipt.
+    observed = math(stop_tick, "-", micros(lower))
+    drift = math(observed, "-", variable("Remaining"))
+    consistent = condition("consistent-range", output(action("number", WFNumberActionNumber=attachment(drift)), "Number"),
+                           4, WFNumberValue=0)
+    action("conditional", GroupingIdentifier=consistent, WFControlFlowMode=1)
+    fail("cursor and remaining span disagree")
+    close(consistent)
+    steps = (86400, 3600, 60, 1, 0.5)
+    for level, duration in enumerate(steps):
+        choose = condition(f"step-{level}", variable("Level"), 4, WFNumberValue=level)
+        assign("Step", number_value(int(duration * 1000)))
+        close(choose)
+    calendar_shift("advance", lower)
+
+    # Save the arithmetic result once, before either branch mutates the
+    # range. The same immutable token owns the edge and selects the final POST.
+    present = require_one("native-candidate", variable("Candidate"))
+    action("conditional", GroupingIdentifier=present, WFControlFlowMode=1)
+    fail("missing candidate")
+    close(present)
+    step_ticks = math(variable("Step"), "×", 1000)
+    after = math(variable("Remaining"), "-", step_ticks)
+    more = positive("more-ranges", after)
+    assign("Upper", variable("Candidate"))
+    action("conditional", GroupingIdentifier=more, WFControlFlowMode=1)
+    assign("Upper", until)
+    close(more)
+
+    # Verify the actual Date advanced by exactly the requested step before
+    # querying. A stale Date must never consume hundreds of identical searches.
+    progress_gate = positive("nonfinal-check", after)
+    actual_step = math(micros(upper), "-", micros(lower))
+    moving = positive("moving", actual_step)
+    action("conditional", GroupingIdentifier=moving, WFControlFlowMode=1)
+    fail("date did not advance by step")
+    close(moving)
+    delta = math(actual_step, "-", step_ticks)
+    exact = condition("expected-step", output(action("number", WFNumberActionNumber=attachment(delta)), "Number"),
+                      4, WFNumberValue=0)
+    action("conditional", GroupingIdentifier=exact, WFControlFlowMode=1)
+    fail("date did not advance by step")
+    close(exact)
+    close(progress_gate)
     date_filter = {"Property": "date", "Operator": 1003, "Removable": True,
                    "Values": {"Date": attachment(variable("Lower")),
                               "AnotherDate": attachment(variable("Upper"))}}
@@ -219,34 +480,29 @@ def build():
                 WFContentItemLimitEnabled=False, WFContentItemSortProperty="date",
                 WFContentItemSortOrder="Oldest First")
 
-    saturated = condition("saturated", count_items(output(found, "Messages")), 2, WFNumberValue=499)
-    middle = action("getitemfromlist", WFInput=attachment(output(found, "Messages")),
-                    WFItemSpecifier="Item At Index", WFItemIndex=250)
-    pivot = split_date(output(middle, "Item from List", field("date")))
-    pivot_text = action("gettext", WFTextActionText=text(pivot))
-    # 300 rows at each of two consecutive seconds can make the inclusive
-    # retry hit the lower edge. Split in the gap instead of dropping ties.
-    assign("Pivot", output(pivot_text, "Text"))
-    stationary = require_one("dense-start", matches(
-        text(output(pivot_text, "Text"), "\n", split_date(variable("Lower"))),
-        r"\A([0-9]{4}-[^\n]+)\n\1\z"))
-    half = action("text.replace", WFInput=text(output(pivot_text, "Text")),
-                  WFReplaceTextFind=r"(?<=:[0-9]{2})\.000(?=Z\z|[+-][0-9]{2}:[0-9]{2}\z)",
-                  WFReplaceTextReplace=".500", WFReplaceTextRegularExpression=True, WFReplaceTextCaseSensitive=True)
-    assign("Pivot", output(half, "Updated Text"))
-    close(stationary)
-    earlier = action("date", WFDateActionMode="Specified Date", WFDateActionDate=text(variable("Pivot")))
-    edges = text(variable("Pivot"), "\n", split_date(output(earlier, "Date")), "\n",
-                 split_date(variable("Lower")), "\n", split_date(variable("Upper")))
-    progress = matches(edges, r"\A([0-9]{4}-[^\n]+)\n\1\n(?!\1\n)[^\n]+\n(?!\1\z)[^\n]+\z")
-    split = require_one("valid-pivot", progress)
-    assign("Upper", output(earlier, "Date"))
-    assign("Boundary", variable("Pivot"))
-    action("conditional", GroupingIdentifier=split, WFControlFlowMode=1)
-    reset("Searching")
-    close(split)
+    result_count = count_items(output(found, "Messages"))
+    action("appendvariable", WFVariableName="Attempts", WFInput=attachment(output(one, "Text")))
+    assign("Searches", count_items(variable("Attempts")))
+    assign("Found", result_count)
+    saturated = condition("saturated", result_count, 2, WFNumberValue=499)
+    # Never stage a capped result. Retry from the same lower bound.
+    for level in reversed(range(len(steps))):
+        retry = condition(f"retry-{level}", variable("Level"), 4, WFNumberValue=level)
+        if level == len(steps) - 1:
+            fail("result cap at minimum step")
+        else:
+            assign("Level", number_value(level + 1))
+        close(retry)
     action("conditional", GroupingIdentifier=saturated, WFControlFlowMode=1)
 
+    # Own [lower, upper) until the inclusive final interval. Compare typed
+    # message instants at the same precision used for signed bounds.
+    edge_tick = micros(upper)
+    next_range = positive("nonfinal-edge", after)
+    assign("Exclusive", edge_tick)
+    action("conditional", GroupingIdentifier=next_range, WFControlFlowMode=1)
+    assign("Exclusive", math(edge_tick, "+", 1))
+    close(next_range)
     group = str(uuid.uuid5(NAMESPACE, "messages-loop")).upper()
     loop = action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
                   WFInput=attachment(output(found, "Messages")))
@@ -262,11 +518,15 @@ def build():
     def plain(*names):
         return output(loop, "Repeat Item", *(field(name) for name in names), string)
 
-    # The right interval owns the exact split timestamp, including ties.
-    # An empty boundary marks the final inclusive interval.
-    message_date = iso(item("date"))
-    boundary = matches(text(split_date(item("date")), "\n", variable("Boundary")), r"\A([^\n]+)\n\1\z")
-    owned = condition("owned", count_items(boundary), 4, WFNumberValue=0)
+    # Retain the entity Date as a Date for the comparison. ISO is wire-only.
+    dated = require_one("date-present", item("date"))
+    action("conditional", GroupingIdentifier=dated, WFControlFlowMode=1)
+    fail("missing message date")
+    close(dated)
+    row_tick = micros(item("date"))
+    hits_edge = positive("right-edge", math(math(row_tick, "-", variable("Exclusive")), "+", 1))
+    action("nothing")
+    action("conditional", GroupingIdentifier=hits_edge, WFControlFlowMode=1)
     action("appendvariable", WFVariableName="Retrieved", WFInput=attachment(output(one, "Text")))
     # A chat... URL fails before looking at any participant or author.
     thread = action("gettext", WFTextActionText=text(output(
@@ -291,12 +551,28 @@ def build():
                     coerce("WFContactContentItem"),
                     {"Type": "WFPropertyVariableAggrandizement", "PropertyName": "Phone Numbers"}, string)
     display = normalize(text(plain("conversation", "displayName")))
-    proof = text(output(normalized, "Text"), "\n", decimal(output(recipients, "Count")), "\n", display, "\n",
+    # Keep localized Count rendering out of the contact proof as well.
+    single = condition("one-recipient", output(recipients, "Count"), 4, WFNumberValue=1)
+    assign("Recipients", output(one, "Text"))
+    action("conditional", GroupingIdentifier=single, WFControlFlowMode=1)
+    assign("Recipients", output(action("gettext", WFTextActionText=text("0")), "Text"))
+    close(single)
+    proof = text(output(normalized, "Text"), "\n", variable("Recipients"), "\n", display, "\n",
                  plain("conversation", "conversationName"), "\n", plain("conversation", "conversationGUID"),
                  "\n", plain("service"), "\n", normalize(text(phones)))
     allowed = require_one("authorized", matches(text(output(normalized, "Text"), "\n", listed), ALLOWED))
     verified = require_one("confirmed-handle", matches(proof, EVIDENCE))
 
+    # The search predicate covers whole seconds. Before reading Body,
+    # enforce both signed edges on the original typed message timestamp.
+    tick = row_tick
+    before_start = positive("before-start", math(variable("FirstTick"), "-", tick))
+    action("nothing")
+    action("conditional", GroupingIdentifier=before_start, WFControlFlowMode=1)
+    after_end = positive("after-end", math(tick, "-", end_ticks))
+    action("nothing")
+    action("conditional", GroupingIdentifier=after_end, WFControlFlowMode=1)
+    message_date = wire_date(item("date"), tick)
     body = action("gettext", WFTextActionText=text(plain("body")))
     # Preserve only legacy identity projections independently confirmed by the
     # service thread. Never serialize an arbitrary author label or contact.
@@ -337,6 +613,7 @@ def build():
         "body": text(output(body, "Text")),
         "sender": text(sender),
         "properties": dictionary({
+            "datePrecision": text("microseconds"),
             "conversationURL": text(output(normalized, "Text")),
             "conversation": dictionary({"conversationGUID": text(thread_guid)}),
             "service": text(service),
@@ -348,31 +625,53 @@ def build():
     serialized = action("gettext", WFTextActionText=text(output(record, "Dictionary")))
     action("appendvariable", WFVariableName="Selected", WFInput=attachment(output(serialized, "Text")))
     reject_else(identified, "NoIdentity")
+    close(after_end)
+    close(before_start)
     reject_else(verified, "Ambiguous")
     reject_else(allowed, "Unlisted")
     close(multiple)
     reject_else(address_ok, "Format")
     reject_else(valid_url, "GroupID")
     reject_else(known, "Ambiguous")
-    close(owned)
+    close(hits_edge)
     action("nothing")
     action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
-    final = condition("final-range", count_items(variable("Boundary")), 4, WFNumberValue=0)
-    assign("Complete", output(one, "Text"))
-    reset("Searching")
-    action("conditional", GroupingIdentifier=final, WFControlFlowMode=1)
-    assign("Lower", variable("Upper"))
-    assign("Upper", output(end, "Date"))
-    reset("Boundary")
-    close(final)
-    close(saturated)
-    close(active)
-    action("nothing")
-    action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=2)
-
-    # A stalled split or exhausted scan must not send even an empty receipt.
-    complete = condition("complete", count_items(variable("Complete")), 4, WFNumberValue=1)
+    action("appendvariable", WFVariableName="Ranges", WFInput=attachment(output(one, "Text")))
+    # An empty successful range advances exactly like any other. A capped
+    # attempt never changes the remaining duration or stages any result.
+    advance = positive("continue-range", after)
+    assign("Lower", upper)
+    assign("Remaining", after)
+    assign("Advanced", math(variable("Advanced"), "+", variable("Step")))
+    # ISO calendar fields have whole-second precision. Finish the second
+    # before widening from a midpoint to a daily step.
+    remainder = action("math", WFInput=attachment(edge_tick), WFMathOperation="…",
+                       WFScientificMathOperation="Modulus", WFScientificMathOperand=1000000)
+    at_half = condition("finish-second", output(remainder, "Calculation Result"), 4, WFNumberValue=500000)
+    assign("Level", number_value(len(steps) - 1))
+    action("conditional", GroupingIdentifier=at_half, WFControlFlowMode=1)
+    assign("Level", zero)
+    close(at_half)
+    action("conditional", GroupingIdentifier=advance, WFControlFlowMode=1)
+    # Prove completion independently of the branch which selected Upper.
+    # Even a bad numeric If must not turn one wide Find into a week of coverage.
+    width = math(edge_tick, "-", micros(lower))
+    unchecked = math(variable("Remaining"), "-", width)
+    covered = condition("covered-tail", output(action("number", WFNumberActionNumber=attachment(unchecked)), "Number"),
+                        4, WFNumberValue=0)
+    action("conditional", GroupingIdentifier=covered, WFControlFlowMode=1)
+    fail("uncovered tail")
+    close(covered)
+    excess = positive("oversized-tail", math(width, "-", step_ticks))
+    fail("oversized final interval")
+    close(excess)
+    bootstrap = condition("verify-bootstrap", variable("Bootstrap"), 4, WFNumberValue=1)
+    enough = condition("minimum-week", count_items(variable("Ranges")), 2, WFNumberValue=6)
+    action("conditional", GroupingIdentifier=enough, WFControlFlowMode=1)
+    fail("fewer than seven completed ranges")
+    close(enough)
+    close(bootstrap)
     total = action("count", Input=attachment(selected), WFCountType="Items")
     wire_total = decimal(output(total, "Count"))
     zero_text = output(action("gettext", WFTextActionText=text("0")), "Text")
@@ -411,8 +710,22 @@ def build():
         assign("Receipt", output(status, "Text"))
         action("conditional", GroupingIdentifier=pending, WFControlFlowMode=1)
         saved = require_one(label + "-committed", matches(data, committed))
-        status = action("gettext", WFTextActionText=text("committed"))
+        # Only display validated counters from a final receipt. Older
+        # servers return inserted without a batch number.
+        def counter(key):
+            node = action("text.replace", WFInput=text(response),
+                          WFReplaceTextFind=r'\A[\s\S]*"' + key + r'"\s*:\s*([0-9]+)[\s\S]*\z',
+                          WFReplaceTextReplace="$1", WFReplaceTextRegularExpression=True,
+                          WFReplaceTextCaseSensitive=True)
+            return output(node, "Updated Text")
+
+        inserted = counter("inserted")
+        status = action("gettext", WFTextActionText=text("committed\nInserted: ", inserted))
         assign("Receipt", output(status, "Text"))
+        numbered = require_one(label + "-numbered", matches(text(response), r'"batch_id"\s*:\s*[1-9][0-9]*\s*[,}]'))
+        status = action("gettext", WFTextActionText=text(variable("Receipt"), "\nBatch ID: ", counter("batch_id")))
+        assign("Receipt", output(status, "Text"))
+        close(numbered)
         action("conditional", GroupingIdentifier=saved, WFControlFlowMode=1)
         reset("Sending")
         error = matches(text(response), r"\Ainvalid batch: (?:page_bounds|page_sequence)\s*\z")
@@ -453,9 +766,9 @@ def build():
     close(tail)
     close(healthy)
     close(nonempty)
-    zero = condition("empty", output(total, "Count"), 4, WFNumberValue=0)
+    empty_gate = condition("empty", output(total, "Count"), 4, WFNumberValue=0)
     post("zero", zero_text, zero_text, text(""), paged=False)
-    close(zero)
+    close(empty_gate)
 
     # Show only local counters and fixed statuses after the last attempt.
     debug = require_one("diagnostics", matches(text(output(diagnostics, "Text")), r"\AON\z"))
@@ -464,7 +777,9 @@ def build():
         return count_items(variable(bucket))
 
     summary = text("Retrieved: ", bucket_size("Retrieved"),
-                   "\nSearches: ", variable("Searches"),
+                   "\nSearches: ", variable("Searches"), "\nSpan (s): ", variable("Span"),
+                   "\nCompleted ranges: ", bucket_size("Ranges"),
+                   "\nLast step limit (ms): ", variable("Step"), "\nLast result: ", variable("Found"),
                    "\nChat ID: ", bucket_size("GroupID"),
                    "\nOutside number format: ", bucket_size("Format"),
                    "\nMultiple recipients: ", bucket_size("Multiple"),
@@ -475,9 +790,13 @@ def build():
                    "\nLast page: ", variable("Wire"), "\nReceipt: ", variable("Receipt"))
     action("showresult", Text=summary)
     close(debug)
-    action("conditional", GroupingIdentifier=complete, WFControlFlowMode=1)
-    action("showresult", Text=text("Incomplete search. No records sent. Check the date range and retry."))
-    close(complete)
+    action("nothing")
+    action("exit")
+    close(advance)
+    close(saturated)
+    action("nothing")
+    action("repeat.count", GroupingIdentifier=scan, WFControlFlowMode=2)
+    fail("search budget exhausted")
     action("nothing")
     return {
         "WFWorkflowActions": actions,
