@@ -182,6 +182,67 @@ var _ = Describe("PostgreSQL import", func() {
 		h = s.handler(readKey)
 	})
 
+	It("pins committed inserts across paging, empty scans and replays", func(ctx SpecContext) {
+		latest := Filter{BatchID: "latest", Limit: 1}
+		list := func(f Filter) Page {
+			var result Page
+			Expect(json.Unmarshal([]byte(toolCall(h, "list_messages", f, false)), &result)).To(Succeed())
+			return result
+		}
+		Expect(list(latest).Messages).To(BeEmpty())
+		upload := func(body string) receipt {
+			var result receipt
+			w := send(h, "POST", ingestPath, ingestKey, body)
+			Expect(w.Code).To(Equal(200))
+			Expect(json.Unmarshal(w.Body.Bytes(), &result)).To(Succeed())
+			return result
+		}
+		first := encode(batch{Messages: []Fields{{SourceID: "original", Body: "old"}}})
+		Expect(upload(first).BatchID).To(Equal(int64(1)))
+		Expect(migrate(ctx, s.db)).To(Succeed())
+		Expect(list(latest).BatchID).To(Equal("1"))
+		existing := list(latest).Messages[0].ID
+		bounds, err := s.window(ctx, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		part := encode(batch{Window: bounds.Token, End: "2", Total: "3", Messages: []Fields{
+			{SourceID: "original", Body: "old"}, {SourceID: "extra", Body: "one"},
+		}})
+		tail := encode(batch{Window: bounds.Token, End: "3", Total: "3", Messages: []Fields{{SourceID: "last", Body: "two"}}})
+		Expect(upload(part).BatchID).To(BeZero())
+		Expect(upload(part).Pending).To(BeTrue())
+		invalid := encode(batch{Window: bounds.Token, End: "3", Total: "3", Messages: []Fields{{SourceID: "broken", Date: new(bounds.Until.Add(time.Second))}}})
+		Expect(send(h, "POST", ingestPath, ingestKey, invalid).Code).To(Equal(400))
+		Expect(list(latest).BatchID).To(Equal("1"))
+		ack := upload(tail)
+		Expect(ack.Inserted).To(Equal(2))
+		Expect(ack.BatchID).To(Equal(int64(2)))
+		page := list(latest)
+		Expect(page.BatchID).To(Equal("2"))
+		Expect(page.Next).To(HaveValue(Equal(1)))
+		Expect(page.Messages[0].ID).NotTo(Equal(existing))
+		Expect(upload(encode(batch{Messages: []Fields{{SourceID: "original", Body: "old"}, {SourceID: "last", Body: "two"}}})).BatchID).To(Equal(int64(3)))
+		Expect(upload(tail)).To(Equal(ack))
+		Expect(list(latest).Messages).To(BeEmpty())
+		Expect(list(latest).BatchID).To(Equal("3"))
+		second := list(Filter{BatchID: page.BatchID, Offset: *page.Next})
+		Expect(second.Messages).To(HaveLen(1))
+		other := second.Messages[0].ID
+		Expect(other).NotTo(Equal(page.Messages[0].ID))
+		Expect(list(Filter{IDs: []string{other, existing, other}}).Messages).To(HaveLen(2))
+		Expect(list(Filter{BatchID: "2", IDs: []string{other, existing}}).Messages).To(Equal(second.Messages))
+		Expect(toolCall(h, "search_messages", Filter{BatchID: "2", Query: "one"}, false)).To(ContainSubstring("one"))
+		for _, bad := range []Filter{{BatchID: "0"}, {BatchID: "-1"}, {BatchID: "new"}, {IDs: []string{"bad"}}, {IDs: make([]string, 101)}} {
+			toolCall(h, "list_messages", bad, true)
+		}
+		toolCall(h, "list_messages", map[string]any{"ids": []string{}}, true)
+		toolCall(h, "list_conversations", Filter{BatchID: "latest"}, true)
+		Expect(list(Filter{BatchID: "2", IDs: []string{existing}}).Messages).To(BeEmpty())
+		Expect(list(Filter{IDs: []string{"msg_" + strings.Repeat("f", 64)}}).Messages).To(BeEmpty())
+		Expect(upload(encode(batch{Count: "0", Records: new("")})).BatchID).To(Equal(int64(4)))
+		Expect(list(latest).BatchID).To(Equal("4"))
+		Expect(list(latest).Messages).To(BeEmpty())
+	})
+
 	It("enforces two independent credentials, no browser origins, and a silent bootstrap", func(ctx SpecContext) {
 		Expect(send(h, "GET", "/healthz", "", "").Code).To(Equal(204))
 		Expect(send(h, "GET", windowPath, readKey, "").Code).To(Equal(401))
@@ -811,6 +872,7 @@ var _ = Describe("PostgreSQL import", func() {
 				res, err := s.save(ctx, raw, "once")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(res.Inserted).To(Equal(2))
+				Expect(res.BatchID).To(Equal(int64(1)))
 			})
 		}
 		wg.Wait()
@@ -825,6 +887,7 @@ var _ = Describe("PostgreSQL import", func() {
 		res, err := s.save(ctx, []byte(encode(batch{Count: "2", Records: &records})), "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.Inserted).To(BeZero())
+		Expect(res.BatchID).To(Equal(int64(2)))
 		a1, _ := normalize(a)
 		a.Date = new(before.In(time.FixedZone("synthetic", 8*3600)))
 		a2, _ := normalize(a)
