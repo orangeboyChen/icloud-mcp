@@ -127,7 +127,10 @@ Apple Account and generate an [app-specific password](https://support.apple.com/
 In K3s, inject `ICLOUD_CALDAV_ACCOUNT` and `ICLOUD_CALDAV_APP_PASSWORD` from a
 Kubernetes Secret using `secretKeyRef`. Keep the Secret outside source control.
 Allow HTTPS egress to `caldav.icloud.com` and the iCloud CalDAV shard discovered
-for the account (`p<number>-caldav.icloud.com`). This integration uses private
+for the account (`p<number>-caldav.icloud.com`). For iCloud in mainland China,
+also allow `caldav.icloud.com.cn` and the discovered
+`p<number>-caldav.icloud.com.cn` shard. Use HTTPS on port 443.
+This integration uses private
 CalDAV collections. Published webcal/ICS links only provide a read-only feed.
 
 Use the existing `MCP_API_KEY` at `/mcp`. A holder of that key can read calendars
