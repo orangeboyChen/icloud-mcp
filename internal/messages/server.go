@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/orangeboyChen/icloud-mcp/internal/calendar"
+
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -21,6 +23,7 @@ import (
 // IngestKey authenticates phone imports. ReadKey protects MCP and event subscriptions. Each is independent.
 type Config struct {
 	DSN, IngestKey, ReadKey string
+	Calendar                *calendar.Client
 	Events                  bool
 	CIDRs                   string
 }
@@ -28,7 +31,8 @@ type Config struct {
 // Environment reads the deployment settings used by Open.
 func Environment() Config {
 	return Config{DSN: os.Getenv("DATABASE_URL"), IngestKey: os.Getenv("INGEST_API_KEY"), ReadKey: os.Getenv("MCP_API_KEY"),
-		Events: os.Getenv("MCP_EVENTS_ENABLED") == "true", CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS")}
+		Calendar: calendar.New(os.Getenv("ICLOUD_CALDAV_ACCOUNT"), os.Getenv("ICLOUD_CALDAV_APP_PASSWORD")),
+		Events:   os.Getenv("MCP_EVENTS_ENABLED") == "true", CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS")}
 }
 
 // Open validates configuration, performs transactional schema migration and builds the authenticated HTTP handler.
@@ -58,7 +62,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		go s.events.run(ctx)
 	}
 	slog.Info("messages ready", "events", c.Events)
-	return s.handler(c.ReadKey), func() { pool.Close() }, nil
+	return s.handler(c.ReadKey, c.Calendar), func() { pool.Close() }, nil
 }
 
 // migrate creates the shared schema inside one transaction.
@@ -103,7 +107,7 @@ func protect(key string, handler http.Handler) http.Handler {
 	})
 }
 
-func (s *store) handler(readKey string) http.Handler {
+func (s *store) handler(readKey string, calendars ...*calendar.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	mux.Handle("GET /v1/messages/window", protect(s.key, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +120,7 @@ func (s *store) handler(readKey string) http.Handler {
 		respond(w, window, err)
 	})))
 	mux.Handle("POST /v1/messages/ingest", protect(s.key, http.HandlerFunc(s.ingest)))
-	mcp := toolsHandler(s)
+	mcp := toolsHandler(s, calendars...)
 	if s.events != nil {
 		mcp = s.events.wrap(mcp)
 	}

@@ -91,6 +91,7 @@ var _ = Describe("read-only MCP", func() {
 		mock.EXPECT().List(gomock.Any(), Filter{Limit: 25}).Return(Page{Messages: []Message{}}, nil)
 		mock.EXPECT().Conversations(gomock.Any(), Filter{Limit: 25}).Return(Chats{Conversations: []Chat{}}, nil)
 		toolCall(h, "list_messages", Filter{}, false)
+		toolCall(h, "list_calendars", struct{}{}, true)
 		toolCall(h, "list_conversations", Filter{}, false)
 		toolCall(h, "search_messages", Filter{Query: " "}, true)
 		toolCall(h, "list_messages", Filter{Limit: 101}, true)

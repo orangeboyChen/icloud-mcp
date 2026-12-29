@@ -118,3 +118,53 @@ docker build -t icloud-mcp:smoke .
 Set `TEST_DATABASE_URL` to a **disposable** PostgreSQL URL before running Go tests. The integration suite uses isolated table prefixes and the main entry-point test migrates the test database. Without it the database tests skip. Tests use Ginkgo, Gomega, gomock, synthetic JSON and a local TLS receiver. Run `go generate ./internal/messages` to regenerate the mock.
 
 CI enforces more than 90% overall statement coverage and runs the container on native Linux AMD64 and ARM64 runners. The manual Release workflow accepts a semantic version or an automatic patch, minor or major bump. It validates the tag, runs checks, builds both images by digest, smoke-tests them, verifies the multi-platform manifest in GHCR and creates a GitHub release. The image uses a non-root user and a read-only filesystem. Replicas of the same deployment must share PostgreSQL, keys, event settings and clock synchronization.
+
+## iCloud Calendar
+
+Calendar tools use Apple iCloud CalDAV over HTTPS from the service. They work on
+Linux without a running Apple device. Enable two-factor authentication on the
+Apple Account and generate an [app-specific password](https://support.apple.com/en-us/102654).
+In K3s, inject `ICLOUD_CALDAV_ACCOUNT` and `ICLOUD_CALDAV_APP_PASSWORD` from a
+Kubernetes Secret using `secretKeyRef`. Keep the Secret outside source control.
+Allow HTTPS egress to `caldav.icloud.com` and the iCloud CalDAV shard discovered
+for the account (`p<number>-caldav.icloud.com`). This integration uses private
+CalDAV collections. Published webcal/ICS links only provide a read-only feed.
+
+Use the existing `MCP_API_KEY` at `/mcp`. A holder of that key can read calendars
+and make changes within the account's privileges. Missing Calendar credentials
+produce a configuration error when a Calendar tool is used. Messages continue
+to use their existing Shortcuts and ingest configuration.
+
+1. Call `list_calendars` to get a `calendar_id` and the available write privileges.
+2. Call `list_events` with that ID, `start: "2026-04-01T00:00:00Z"` and
+   `end: "2026-04-08T00:00:00Z"`. Use `search_events` with the same arguments
+   plus `query: "planning"` for a literal title, description or location match.
+   The query can span at most 93 days and return at most 100 resources.
+   Narrow the range on a limit error.
+3. Call `get_event` with the calendar and event IDs. Read results use the
+   original iCalendar date values and TZIDs. A recurring result contains the
+   series and its stored exceptions as components, without expanding occurrences.
+4. Call `create_event` with the calendar ID, a unique `request_id`, `title` and
+   `dates`. For an all-day event, use
+   `{"start":"2026-04-01","end":"2026-04-02","all_day":true}`, with an exclusive
+   end date. For timed events, pass RFC3339 instants with explicit offsets.
+   An optional IANA `timezone` validates both offsets against DST. The service
+   stores newly specified timed dates in UTC. Optional fields include
+   `location`, `description` and `reminder_minutes`.
+5. Call `update_event` with both IDs, the current `etag` and only the fields
+   to change. Omit `dates` to preserve the existing date properties. Set
+   `reminder_minutes` to `-1` to clear display alarms. Call `delete_event` with
+   both IDs and the current `etag` when the user authorizes deletion. Refresh
+   the event after a version conflict or a successful write without a new ETag.
+
+Reusing a creation request ID prevents duplicate writes to an existing resource.
+A repeated successful creation may return a conflict. List events to recover it.
+Writes are limited to standalone events without organizers or attendees. Moving
+events between calendars, editing series or exceptions, invitations, and Calendar
+change subscriptions are outside the current tool set.
+
+The implementation uses WebDAV discovery, CalDAV date queries and conditional
+writes from [RFC 4791](https://datatracker.ietf.org/doc/html/rfc4791). The
+`go-ical` parser/encoder keeps properties and components during edits. Tests
+exercise the MCP HTTP transport against a synthetic TLS CalDAV server, without
+using a live Apple account.
