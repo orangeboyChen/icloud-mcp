@@ -2,10 +2,13 @@ package calendar
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -139,4 +142,63 @@ var _ = Describe("iCloud collection synchronization", func() {
 			Expect(next.Token).To(BeEmpty())
 		}
 	})
+})
+
+var _ = It("caches successful discovery and refreshes after a collection disappears", func(ctx SpecContext) {
+	f := &fixture{}
+	var discoveries atomic.Int32
+	c := testClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			discoveries.Add(1)
+			f.serve(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusGone)
+	})
+	calendars, err := c.SyncCalendars(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	discoveryCount := discoveries.Load()
+	Expect(discoveryCount).To(BeNumerically(">", 0))
+	cached, err := c.SyncCalendars(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(cached).To(Equal(calendars))
+	Expect(discoveries.Load()).To(Equal(discoveryCount))
+	_, err = c.Sync(ctx, calendars[0], SyncState{})
+	Expect(err).To(MatchError(errResourceNotFound))
+	_, err = c.SyncCalendars(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(discoveries.Load()).To(Equal(2 * discoveryCount))
+})
+
+var _ = It("surfaces Retry-After from busy CalDAV responses without exposing the body", func(ctx SpecContext) {
+	f := &fixture{}
+	for _, tc := range []struct {
+		status int
+		value  string
+	}{
+		{http.StatusTooManyRequests, "120"},
+		{http.StatusServiceUnavailable, time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)},
+		{http.StatusTooManyRequests, "invalid"},
+	} {
+		c := testClient(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PROPFIND" {
+				f.serve(w, r)
+				return
+			}
+			w.Header().Set("Retry-After", tc.value)
+			w.WriteHeader(tc.status)
+			io.WriteString(w, "private provider response")
+		})
+		calendars, err := c.SyncCalendars(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = c.Sync(ctx, calendars[0], SyncState{})
+		var busy *BusyError
+		Expect(errors.As(err, &busy)).To(BeTrue())
+		Expect(err.Error()).NotTo(ContainSubstring("private"))
+		if tc.value == "invalid" {
+			Expect(busy.RetryAt).To(BeZero())
+		} else {
+			Expect(busy.RetryAt).To(BeTemporally("~", time.Now().Add(2*time.Minute), 5*time.Second))
+		}
+	}
 })

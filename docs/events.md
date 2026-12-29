@@ -77,8 +77,16 @@ updated events with `get_event`. A change to a recurring series or one of its
 exceptions identifies the stored series resource. A resource moved between
 calendars can appear as a deletion and a creation.
 
-The service checks iCloud about once a minute under normal conditions, including
-changes made outside MCP. The first successful sync of each calendar establishes
+The service waits five minutes between successful polls by default, including
+when watching changes made outside MCP. Set `ICLOUD_CALDAV_SYNC_INTERVAL` to a
+Go duration of at least `1m` to change the interval. Replicas sharing PostgreSQL
+coordinate one polling round per Apple Account. The worker reuses the discovered
+calendar list for up to 15 minutes. If iCloud returns HTTP 429 or 503, the worker
+ends the round and honors `Retry-After` as a minimum delay. Repeated failures
+increase the retry interval exponentially with jitter. Cooldowns survive worker
+restarts.
+
+The first successful sync of each calendar establishes
 a silent baseline. After that, it persists the WebDAV sync token, resource
 revisions and queued callbacks in PostgreSQL transactionally. Replicas share the
 checkpoint and only one commits each revision. An expired token triggers a

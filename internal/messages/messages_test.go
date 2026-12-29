@@ -160,7 +160,7 @@ func database(ctx context.Context) (*gorm.DB, string, string) {
 	db := openSyntheticDB(raw, prefix)
 	Expect(migrate(ctx, db)).To(Succeed())
 	DeferCleanup(func() {
-		Expect(db.Migrator().DropTable(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}, &calendarCheckpoint{})).To(Succeed())
+		Expect(db.Migrator().DropTable(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}, &calendarCheckpoint{}, &calendarPollSchedule{})).To(Succeed())
 	})
 	return db, raw, prefix
 }

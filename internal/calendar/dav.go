@@ -12,12 +12,16 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const maxResponse = 8 << 20
 const properties = ` xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"`
+
+var errResourceNotFound = errors.New("iCloud calendar resource not found")
 
 var appleHost = regexp.MustCompile(`^(caldav|p[0-9]+-caldav)\.icloud\.com$`)
 
@@ -26,6 +30,9 @@ type Client struct {
 	root              *url.URL
 	http              *http.Client
 	allowed           func(*url.URL) bool
+	syncDiscoveryMu   sync.Mutex
+	syncDiscovery     []Calendar
+	syncDiscoveryEnds time.Time
 }
 
 func New(account, password string) *Client {
@@ -60,6 +67,23 @@ func (c *Client) href(base *url.URL, raw string) (*url.URL, error) {
 		return nil, errors.New("invalid iCloud CalDAV resource")
 	}
 	return u, nil
+}
+
+// BusyError carries the provider's cooldown without exposing response content.
+type BusyError struct {
+	RetryAt time.Time
+}
+
+func (e *BusyError) Error() string {
+	return "iCloud CalDAV is temporarily busy"
+}
+
+func retryAfter(value string, now time.Time) time.Time {
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return now.Add(time.Duration(seconds) * time.Second)
+	}
+	at, _ := http.ParseTime(value)
+	return at
 }
 
 type response struct {
@@ -113,7 +137,9 @@ func (c *Client) request(ctx context.Context, method string, target *url.URL, bo
 			}
 			return response{}, errors.New("iCloud denied access to this calendar operation")
 		case 404, 410:
-			return response{}, errors.New("iCloud calendar resource not found")
+			return response{}, errResourceNotFound
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			return response{}, &BusyError{RetryAt: retryAfter(res.Header.Get("Retry-After"), time.Now())}
 		case 409, 412, 428:
 			return response{}, errors.New("iCloud calendar conflict; refresh the event before retrying")
 		}

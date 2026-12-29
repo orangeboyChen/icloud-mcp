@@ -12,9 +12,12 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	ical "github.com/emersion/go-ical"
 )
+
+const calendarDiscoveryTTL = 15 * time.Minute
 
 var errInvalidSyncToken = errors.New("iCloud calendar sync token is no longer valid")
 
@@ -45,14 +48,30 @@ func (c *Client) SyncScope() string {
 }
 
 func (c *Client) SyncCalendars(ctx context.Context) ([]Calendar, error) {
-	return c.calendars(ctx)
+	c.syncDiscoveryMu.Lock()
+	defer c.syncDiscoveryMu.Unlock()
+	if time.Now().Before(c.syncDiscoveryEnds) {
+		return slices.Clone(c.syncDiscovery), nil
+	}
+	items, err := c.calendars(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.syncDiscovery = items
+	c.syncDiscoveryEnds = time.Now().Add(calendarDiscoveryTTL)
+	return slices.Clone(items), nil
 }
 
 // Sync fetches an RFC 6578 delta, rebuilding the inventory when its token expires.
 func (c *Client) Sync(ctx context.Context, cal Calendar, before SyncState) (SyncState, error) {
 	next, err := c.syncPages(ctx, cal, before)
 	if errors.Is(err, errInvalidSyncToken) && before.Token != "" {
-		return c.syncPages(ctx, cal, SyncState{})
+		next, err = c.syncPages(ctx, cal, SyncState{})
+	}
+	if errors.Is(err, errResourceNotFound) {
+		c.syncDiscoveryMu.Lock()
+		c.syncDiscoveryEnds = time.Time{}
+		c.syncDiscoveryMu.Unlock()
 	}
 	return next, err
 }

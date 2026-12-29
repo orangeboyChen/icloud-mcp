@@ -20,10 +20,14 @@ import (
 type calendarFixture struct {
 	sync           func(calendar.SyncState) (calendar.SyncState, error)
 	discoveryError error
+	calendars      []calendar.Calendar
 }
 
 func (f calendarFixture) SyncScope() string { return "synthetic" }
 func (f calendarFixture) SyncCalendars(context.Context) ([]calendar.Calendar, error) {
+	if f.calendars != nil {
+		return f.calendars, f.discoveryError
+	}
 	return []calendar.Calendar{{ID: "synthetic-calendar"}}, f.discoveryError
 }
 func (f calendarFixture) Sync(_ context.Context, _ calendar.Calendar, before calendar.SyncState) (calendar.SyncState, error) {
@@ -145,4 +149,94 @@ var _ = It("delivers signed external calendar changes with a durable checkpoint 
 	Expect(rpc(h, "events/unsubscribe", params(calendarChanged)).Error).To(BeNil())
 	Expect(db.Model(&subscription{}).Count(&count).Error).To(Succeed())
 	Expect(count).To(Equal(int64(1)))
+})
+
+var _ = It("coordinates polls before contacting Apple and persists provider cooldown across replicas", func(ctx SpecContext) {
+	db, dsn, prefix := database(ctx)
+	worker := events{db: db}
+	peer := events{db: openSyntheticDB(dsn, prefix)}
+	interval := 5 * time.Minute
+	var calls int
+	retryAt := time.Now().Add(45 * time.Minute)
+	source := calendarFixture{
+		calendars: []calendar.Calendar{{ID: "first"}, {ID: "second"}},
+		sync: func(calendar.SyncState) (calendar.SyncState, error) {
+			calls++
+			_, err := peer.pollCalendarOnSchedule(ctx, calendarFixture{
+				discoveryError: errors.New("peer must not contact iCloud"),
+			}, interval)
+			Expect(err).NotTo(HaveOccurred())
+			return calendar.SyncState{}, &calendar.BusyError{RetryAt: retryAt}
+		},
+	}
+	delay, err := worker.pollCalendarOnSchedule(ctx, source, interval)
+	Expect(err).To(MatchError("iCloud CalDAV is temporarily busy"))
+	Expect(calls).To(Equal(1))
+	Expect(delay).To(BeNumerically(">", 44*time.Minute))
+
+	var state calendarPollSchedule
+	Expect(db.Take(&state, "scope = ?", source.SyncScope()).Error).To(Succeed())
+	Expect(state.NextAttempt).To(BeTemporally("~", retryAt, time.Second))
+	Expect(state.Failures).To(Equal(1))
+	Expect(state.Owner).To(BeEmpty())
+	// A restarted worker reads the same cooldown instead of contacting Apple.
+	_, err = peer.pollCalendarOnSchedule(ctx, calendarFixture{
+		discoveryError: errors.New("cooldown must survive restart"),
+	}, interval)
+	Expect(err).NotTo(HaveOccurred())
+
+	owner, acquired, err := peer.claimCalendarPoll(ctx, source.SyncScope(), retryAt.Add(time.Second))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(acquired).To(BeTrue())
+	Expect(owner.Failures).To(Equal(1))
+	_, acquired, err = worker.claimCalendarPoll(ctx, source.SyncScope(), owner.NextAttempt.Add(-time.Second))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(acquired).To(BeFalse())
+	replacement, acquired, err := worker.claimCalendarPoll(ctx, source.SyncScope(), owner.NextAttempt.Add(time.Second))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(acquired).To(BeTrue())
+	Expect(replacement.Owner).NotTo(Equal(owner.Owner))
+})
+
+var _ = It("releases its lease on shutdown during a sync", func(ctx SpecContext) {
+	db, _, _ := database(ctx)
+	worker := events{db: db}
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	source := calendarFixture{sync: func(calendar.SyncState) (calendar.SyncState, error) {
+		cancel()
+		return calendar.SyncState{}, run.Err()
+	}}
+	worker.runCalendarSync(run, source, defaultCalendarSyncInterval)
+	var state calendarPollSchedule
+	Expect(db.Take(&state, "scope = ?", source.SyncScope()).Error).To(Succeed())
+	Expect(state.Owner).To(BeEmpty())
+	Expect(state.NextAttempt).To(BeTemporally(">", time.Now()))
+})
+
+var _ = It("defaults to five minutes and uses bounded exponential fallback when Retry-After is absent", func() {
+	interval, err := calendarSyncInterval("")
+	Expect(err).NotTo(HaveOccurred())
+	Expect(interval).To(Equal(5 * time.Minute))
+	configured, err := calendarSyncInterval("15m")
+	Expect(err).NotTo(HaveOccurred())
+	Expect(configured).To(Equal(15 * time.Minute))
+	for _, input := range []string{"bad", "-1m", "30s"} {
+		_, err := calendarSyncInterval(input)
+		Expect(err).To(HaveOccurred())
+	}
+	now := time.Now()
+	for failures, bounds := range map[int][2]time.Duration{
+		0:  {5 * time.Minute, 10 * time.Minute},
+		1:  {10 * time.Minute, 20 * time.Minute},
+		12: {30 * time.Minute, time.Hour},
+	} {
+		delay, count := calendarPollDelay(interval, failures, now, errors.New("synthetic error"))
+		Expect(count).To(Equal(failures + 1))
+		Expect(delay).To(BeNumerically(">=", bounds[0]))
+		Expect(delay).To(BeNumerically("<", bounds[1]))
+	}
+	delay, count := calendarPollDelay(interval, 12, now, nil)
+	Expect(delay).To(Equal(interval))
+	Expect(count).To(BeZero())
 })

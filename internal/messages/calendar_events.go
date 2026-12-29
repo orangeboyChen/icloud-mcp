@@ -4,15 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"log/slog"
 	"time"
 
 	"github.com/orangeboyChen/icloud-mcp/internal/calendar"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
-
-const calendarSyncInterval = time.Minute
 
 type calendarCheckpoint struct {
 	Scope      string `gorm:"primaryKey"`
@@ -26,21 +23,6 @@ type calendarSource interface {
 	SyncScope() string
 	SyncCalendars(context.Context) ([]calendar.Calendar, error)
 	Sync(context.Context, calendar.Calendar, calendar.SyncState) (calendar.SyncState, error)
-}
-
-func (e events) runCalendarSync(ctx context.Context, source calendarSource) {
-	ticker := time.NewTicker(calendarSyncInterval)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		if err := e.pollCalendars(ctx, source); err != nil && ctx.Err() == nil {
-			slog.Warn("iCloud Calendar synchronization will retry")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
 }
 
 func (e events) pollCalendars(ctx context.Context, source calendarSource) error {
@@ -60,6 +42,10 @@ func (e events) pollCalendars(ctx context.Context, source calendarSource) error 
 		item, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		err := e.pollCalendar(item, source, scope, cal)
 		cancel()
+		var busy *calendar.BusyError
+		if errors.As(err, &busy) {
+			return err
+		}
 		if err != nil {
 			failed = err
 		}

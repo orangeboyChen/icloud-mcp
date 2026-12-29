@@ -165,10 +165,12 @@ outside the current tool set.
 
 Set `MCP_EVENTS_ENABLED=true` with the Calendar credentials to enable
 [`calendar.changed` subscriptions](docs/events.md#calendar-changes). On Linux,
-the service syncs each visible calendar periodically with iCloud and queues
+the service syncs each visible calendar with iCloud every five minutes by default
+and queues
 signed webhooks for observed event creations, updates and deletions, including
 changes from iPhone, Mac, iCloud.com or the MCP write tools. It uses the same
-PostgreSQL database and callback policy as Messages.
+PostgreSQL database and callback policy as Messages. Set
+`ICLOUD_CALDAV_SYNC_INTERVAL` to override the polling interval.
 
 The implementation uses WebDAV discovery, CalDAV date queries and conditional
 writes from [RFC 4791](https://datatracker.ietf.org/doc/html/rfc4791). The
