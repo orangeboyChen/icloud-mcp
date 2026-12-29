@@ -1,6 +1,7 @@
 package calendar
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -28,6 +29,17 @@ func writeSync(w http.ResponseWriter, token, rows string) {
 	fmt.Fprintf(w, `<D:multistatus%s>%s<D:sync-token>%s</D:sync-token></D:multistatus>`, properties, rows, token)
 }
 
+func drainSync(ctx context.Context, c *Client, cal Calendar, state SyncState) (SyncState, error) {
+	for range 8 {
+		next, more, err := c.SyncPage(ctx, cal, state)
+		if err != nil || !more {
+			return next, err
+		}
+		state = next
+	}
+	return SyncState{}, errors.New("fixture did not finish")
+}
+
 var _ = Describe("iCloud collection synchronization", func() {
 	It("follows Apple collection rows, paginates changes, filters tasks and rebuilds an expired token", func(ctx SpecContext) {
 		f := fixture{}
@@ -44,6 +56,10 @@ var _ = Describe("iCloud collection synchronization", func() {
 			raw, _ := io.ReadAll(r.Body)
 			body := string(raw)
 			if strings.Contains(body, "<D:sync-collection") {
+				if r.Header.Get("Depth") != "0" || !strings.Contains(body, "<D:sync-level>1</D:sync-level>") {
+					w.WriteHeader(400)
+					return
+				}
 				switch {
 				case strings.Contains(body, "<D:sync-token></D:sync-token>"):
 					writeSync(w, "base-page", appleCollection+syncRow("old.ics", `"old"`)+syncRow("updated.ics", `"v1"`))
@@ -66,7 +82,7 @@ var _ = Describe("iCloud collection synchronization", func() {
 			var requested struct {
 				Hrefs []string `xml:"DAV: href"`
 			}
-			if xml.Unmarshal(raw, &requested) != nil || !strings.Contains(body, "calendar-multiget") {
+			if xml.Unmarshal(raw, &requested) != nil || !strings.Contains(body, "calendar-multiget") || len(r.Header.Values("Depth")) != 0 {
 				w.WriteHeader(400)
 				return
 			}
@@ -100,10 +116,10 @@ var _ = Describe("iCloud collection synchronization", func() {
 		calendars, err := c.SyncCalendars(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calendars).To(HaveLen(1))
-		base, err := c.Sync(ctx, calendars[0], SyncState{})
+		base, err := drainSync(ctx, c, calendars[0], SyncState{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(base.Token).To(Equal("base"))
-		delta, err := c.Sync(ctx, calendars[0], base)
+		delta, err := drainSync(ctx, c, calendars[0], base)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(delta.Token).To(Equal("delta"))
 		Expect(base.Changes(delta)).To(ConsistOf(
@@ -111,11 +127,11 @@ var _ = Describe("iCloud collection synchronization", func() {
 		))
 		Expect(base.Resources).To(HaveLen(2))
 		Expect(delta.Resources[id("task.ics")].Event).To(BeFalse())
-		caughtUp, err := c.Sync(ctx, calendars[0], delta)
+		caughtUp, err := drainSync(ctx, c, calendars[0], delta)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(delta.Changes(caughtUp)).To(BeEmpty())
 		delta.Token = "expired"
-		rebuilt, err := c.Sync(ctx, calendars[0], delta)
+		rebuilt, err := drainSync(ctx, c, calendars[0], delta)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rebuilt).To(Equal(base))
 	})
@@ -137,7 +153,7 @@ var _ = Describe("iCloud collection synchronization", func() {
 			})
 			calendars, err := c.SyncCalendars(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			next, err := c.Sync(ctx, calendars[0], SyncState{Token: "before"})
+			next, err := drainSync(ctx, c, calendars[0], SyncState{Token: "before"})
 			Expect(err).To(MatchError(ContainSubstring(tc.message)))
 			Expect(next.Token).To(BeEmpty())
 		}
@@ -163,7 +179,7 @@ var _ = It("caches successful discovery and refreshes after a collection disappe
 	Expect(err).NotTo(HaveOccurred())
 	Expect(cached).To(Equal(calendars))
 	Expect(discoveries.Load()).To(Equal(discoveryCount))
-	_, err = c.Sync(ctx, calendars[0], SyncState{})
+	_, err = drainSync(ctx, c, calendars[0], SyncState{})
 	Expect(err).To(MatchError(errResourceNotFound))
 	_, err = c.SyncCalendars(ctx)
 	Expect(err).NotTo(HaveOccurred())
@@ -191,7 +207,7 @@ var _ = It("surfaces Retry-After from busy CalDAV responses without exposing the
 		})
 		calendars, err := c.SyncCalendars(ctx)
 		Expect(err).NotTo(HaveOccurred())
-		_, err = c.Sync(ctx, calendars[0], SyncState{})
+		_, err = drainSync(ctx, c, calendars[0], SyncState{})
 		var busy *BusyError
 		Expect(errors.As(err, &busy)).To(BeTrue())
 		Expect(err.Error()).NotTo(ContainSubstring("private"))
@@ -200,5 +216,98 @@ var _ = It("surfaces Retry-After from busy CalDAV responses without exposing the
 		} else {
 			Expect(busy.RetryAt).To(BeTemporally("~", time.Now().Add(2*time.Minute), 5*time.Second))
 		}
+	}
+})
+
+var _ = It("retries a top-level limit refusal once and treats 207 truncation as another page", func(ctx SpecContext) {
+	f := &fixture{}
+	var reports atomic.Int32
+	c := testClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			f.serve(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		n := reports.Add(1)
+		if r.Header.Get("Depth") != "0" {
+			w.WriteHeader(400)
+			return
+		}
+		limit := strings.Contains(string(raw), "<D:limit>")
+		if n != 3 && limit != (n == 1 || n == 4) {
+			w.WriteHeader(400)
+			return
+		}
+		switch n {
+		case 2:
+			truncated := strings.ReplaceAll(syncRow("", ""), "404 Not Found", "507 Insufficient Storage")
+			writeSync(w, "partial", truncated+syncRow("deleted.ics", ""))
+		case 3:
+			if !limit || !strings.Contains(string(raw), ">partial<") {
+				w.WriteHeader(400)
+				return
+			}
+			writeSync(w, "complete", "")
+		default:
+			w.WriteHeader(507)
+			io.WriteString(w, `<D:error xmlns:D="DAV:"><D:number-of-matches-within-limits/></D:error>`)
+		}
+	})
+	items, err := c.SyncCalendars(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	partial, more, err := c.SyncPage(ctx, items[0], SyncState{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(more).To(BeTrue())
+	Expect(partial.Token).To(Equal("partial"))
+	complete, more, err := c.SyncPage(ctx, items[0], partial)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(more).To(BeFalse())
+	Expect(complete.Token).To(Equal("complete"))
+	_, _, err = c.SyncPage(ctx, items[0], complete)
+	Expect(err).To(MatchError(errSyncLimitRefused))
+	Expect(reports.Load()).To(Equal(int32(5)))
+})
+
+var _ = It("rejects oversized pages and discards a page when multiget observes a changed ETag", func(ctx SpecContext) {
+	f := &fixture{}
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{"large", "page size limit"},
+		{"changed", "changed during synchronization"},
+		{"collection-failure", "failed for the collection"},
+		{"no-space", "insufficient storage"},
+	} {
+		c := testClient(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PROPFIND" {
+				f.serve(w, r)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			switch {
+			case strings.Contains(string(body), "calendar-multiget"):
+				w.WriteHeader(207)
+				fmt.Fprintf(w, "<D:multistatus%s>", properties)
+				occurrenceRow(w, "raced.ics", original)
+				io.WriteString(w, "</D:multistatus>")
+			case tc.mode == "large":
+				writeSync(w, "oversized", strings.Repeat(syncRow("member.ics", ""), maxSyncPageMembers+2))
+			case tc.mode == "collection-failure":
+				writeSync(w, "unavailable", strings.ReplaceAll(syncRow("", ""), "404 Not Found", "403 Forbidden"))
+			case tc.mode == "no-space":
+				w.WriteHeader(507)
+			default:
+				writeSync(w, "after-race", syncRow("raced.ics", `"before-race"`))
+			}
+		})
+		calendars, err := c.SyncCalendars(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		state := SyncState{Token: "previous", Resources: map[string]Resource{"existing": {ETag: `"earlier"`, Event: true}}}
+		next, more, err := c.SyncPage(ctx, calendars[0], state)
+		Expect(err).To(MatchError(ContainSubstring(tc.want)))
+		Expect(more).To(BeFalse())
+		Expect(next.Token).To(BeEmpty())
+		Expect(state.Resources).To(HaveLen(1))
 	}
 })

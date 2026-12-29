@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/orangeboyChen/icloud-mcp/internal/calendar"
@@ -11,80 +13,142 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const calendarPagesPerRound = 4
+
 type calendarCheckpoint struct {
-	Scope      string `gorm:"primaryKey"`
-	CalendarID string `gorm:"primaryKey"`
-	Version    int64
-	Token      string
-	Resources  map[string]calendar.Resource `gorm:"serializer:json"`
+	Scope           string `gorm:"primaryKey"`
+	CalendarID      string `gorm:"primaryKey"`
+	Version         int64
+	Token           string
+	Resources       map[string]calendar.Resource `gorm:"serializer:json"`
+	StagedToken     string
+	StagedResources map[string]calendar.Resource `gorm:"serializer:json"`
 }
 
 type calendarSource interface {
 	SyncScope() string
 	SyncCalendars(context.Context) ([]calendar.Calendar, error)
-	Sync(context.Context, calendar.Calendar, calendar.SyncState) (calendar.SyncState, error)
+	SyncPage(context.Context, calendar.Calendar, calendar.SyncState) (calendar.SyncState, bool, error)
 }
 
-func (e events) pollCalendars(ctx context.Context, source calendarSource) error {
+func (e events) pollCalendars(ctx context.Context, source calendarSource, lease *calendarPollSchedule) error {
 	discovery, done := context.WithTimeout(ctx, 40*time.Second)
 	calendars, err := source.SyncCalendars(discovery)
 	done()
 	if err != nil {
 		return err
 	}
+	if lease != nil {
+		calendars = calendarsAfter(calendars, lease.Cursor)
+	}
 	// A replica with a different MCP key needs its own delivery checkpoint.
 	scope := digest([]byte(e.binding + ":" + source.SyncScope()))
 	var failed error
-	for _, cal := range calendars {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for range calendarPagesPerRound {
+		if len(calendars) == 0 {
+			break
 		}
-		item, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err := e.pollCalendar(item, source, scope, cal)
-		cancel()
-		var busy *calendar.BusyError
-		if errors.As(err, &busy) {
-			return err
+		var remaining []calendar.Calendar
+		for _, cal := range calendars {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			item, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			more, err := e.pollCalendarPage(item, source, scope, cal)
+			cancel()
+			var busy *calendar.BusyError
+			if errors.As(err, &busy) && ctx.Err() != nil {
+				return err
+			}
+			// Save the last finished attempt. If the round interrupted this page,
+			// the next replica starts here with a fresh page deadline.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if lease != nil {
+				update := e.db.WithContext(ctx).Model(lease).Where("owner = ?", lease.Owner).Update("cursor", cal.ID)
+				if update.Error != nil {
+					return errors.Join(err, update.Error)
+				}
+				if update.RowsAffected == 0 {
+					return errors.Join(err, errors.New("calendar polling lease lost"))
+				}
+			}
+			if busy != nil {
+				return err
+			}
+			if err != nil {
+				failed = err
+			} else if more {
+				remaining = append(remaining, cal)
+			}
 		}
-		if err != nil {
-			failed = err
-		}
+		calendars = remaining
 	}
 	return failed
 }
 
-func (e events) pollCalendar(ctx context.Context, source calendarSource, scope string, cal calendar.Calendar) error {
+func calendarsAfter(items []calendar.Calendar, cursor string) []calendar.Calendar {
+	items = slices.Clone(items)
+	slices.SortFunc(items, func(a, b calendar.Calendar) int { return strings.Compare(a.ID, b.ID) })
+	for i, cal := range items {
+		if cal.ID > cursor {
+			return slices.Concat(items[i:], items[:i])
+		}
+	}
+	return items
+}
+
+func (e events) pollCalendarPage(ctx context.Context, source calendarSource, scope string, cal calendar.Calendar) (bool, error) {
 	var state calendarCheckpoint
 	err := e.db.WithContext(ctx).Take(&state, "scope = ? AND calendar_id = ?", scope, cal.ID).Error
-	baseline := errors.Is(err, gorm.ErrRecordNotFound)
-	if err != nil && !baseline {
-		return err
+	missing := errors.Is(err, gorm.ErrRecordNotFound)
+	if err != nil && !missing {
+		return false, err
+	}
+	committed := calendar.SyncState{Token: state.Token, Resources: state.Resources}
+	start := committed
+	if state.StagedToken != "" {
+		start = calendar.SyncState{Token: state.StagedToken, Resources: state.StagedResources}
+	}
+	next, more, err := source.SyncPage(ctx, cal, start)
+	if err != nil {
+		return false, err
+	}
+	if !more && state.StagedToken == "" && committed.Token == next.Token {
+		return false, nil
 	}
 
-	before := calendar.SyncState{Token: state.Token, Resources: state.Resources}
-	next, err := source.Sync(ctx, cal, before)
-	if err != nil {
-		return err
+	updated := calendarCheckpoint{
+		Scope: scope, CalendarID: cal.ID, Version: state.Version + 1,
+		Token: next.Token, Resources: next.Resources,
 	}
-	if !baseline && next.Token == before.Token {
-		return nil
+	if more {
+		updated.Token, updated.Resources = committed.Token, committed.Resources
+		updated.StagedToken, updated.StagedResources = next.Token, next.Resources
 	}
+	saved := false
 	now := time.Now().UTC()
-	return e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if baseline {
-			return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&calendarCheckpoint{
-				Scope: scope, CalendarID: cal.ID, Version: 1, Token: next.Token, Resources: next.Resources,
-			}).Error
+	err = e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var write *gorm.DB
+		if missing {
+			write = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&updated)
+		} else {
+			write = tx.Model(&state).Where("version = ?", state.Version).
+				Select("version", "token", "resources", "staged_token", "staged_resources").Updates(updated)
 		}
-		// Only the replica holding the observed revision may advance it. Outbox
-		// insertion and advancement commit or roll back together.
-		update := tx.Model(&state).Where("version = ?", state.Version).Select("version", "token", "resources").
-			Updates(calendarCheckpoint{Version: state.Version + 1, Token: next.Token, Resources: next.Resources})
-		if update.Error != nil || update.RowsAffected == 0 {
-			return update.Error
+		if write.Error != nil || write.RowsAffected == 0 {
+			return write.Error
 		}
-		return e.enqueueCalendar(tx, cal.ID, before.Changes(next), now)
+		saved = true
+		// Staging cannot publish changes. Finishing a first baseline is silent;
+		// finishing a subsequent delta publishes with the checkpoint in one commit.
+		if more || committed.Token == "" {
+			return nil
+		}
+		return e.enqueueCalendar(tx, cal.ID, committed.Changes(next), now)
 	})
+	return saved && more, err
 }
 
 func (e events) enqueueCalendar(tx *gorm.DB, calendarID string, changes []calendar.Change, now time.Time) error {

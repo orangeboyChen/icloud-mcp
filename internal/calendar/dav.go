@@ -138,6 +138,18 @@ func (c *Client) request(ctx context.Context, method string, target *url.URL, bo
 			return response{}, errors.New("iCloud denied access to this calendar operation")
 		case 404, 410:
 			return response{}, errResourceNotFound
+		case http.StatusInsufficientStorage:
+			if method == "REPORT" {
+				var problem struct {
+					XMLName xml.Name  `xml:"DAV: error"`
+					Limit   *struct{} `xml:"DAV: number-of-matches-within-limits"`
+				}
+				raw, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+				if xml.Unmarshal(raw, &problem) == nil && problem.Limit != nil {
+					return response{}, errSyncLimitRefused
+				}
+			}
+			return response{}, errors.New("iCloud CalDAV has insufficient storage")
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			return response{}, &BusyError{RetryAt: retryAfter(res.Header.Get("Retry-After"), time.Now())}
 		case 409, 412, 428:
@@ -186,7 +198,11 @@ func successful(status string) bool {
 }
 
 func (c *Client) multi(ctx context.Context, method string, target *url.URL, depth, query string) ([]davRow, *url.URL, error) {
-	res, err := c.request(ctx, method, target, query, http.Header{"Depth": {depth}, "Content-Type": {"application/xml; charset=utf-8"}})
+	headers := http.Header{"Content-Type": {"application/xml; charset=utf-8"}}
+	if depth != "" {
+		headers.Set("Depth", depth)
+	}
+	res, err := c.request(ctx, method, target, query, headers)
 	if err != nil {
 		return nil, nil, err
 	}

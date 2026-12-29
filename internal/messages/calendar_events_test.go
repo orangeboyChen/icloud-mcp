@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -20,6 +21,7 @@ import (
 type calendarFixture struct {
 	sync           func(calendar.SyncState) (calendar.SyncState, error)
 	discoveryError error
+	syncPage       func(context.Context, calendar.Calendar, calendar.SyncState) (calendar.SyncState, bool, error)
 	calendars      []calendar.Calendar
 }
 
@@ -30,8 +32,12 @@ func (f calendarFixture) SyncCalendars(context.Context) ([]calendar.Calendar, er
 	}
 	return []calendar.Calendar{{ID: "synthetic-calendar"}}, f.discoveryError
 }
-func (f calendarFixture) Sync(_ context.Context, _ calendar.Calendar, before calendar.SyncState) (calendar.SyncState, error) {
-	return f.sync(before)
+func (f calendarFixture) SyncPage(ctx context.Context, cal calendar.Calendar, before calendar.SyncState) (calendar.SyncState, bool, error) {
+	if f.syncPage != nil {
+		return f.syncPage(ctx, cal, before)
+	}
+	next, err := f.sync(before)
+	return next, false, err
 }
 
 var _ = It("delivers signed external calendar changes with a durable checkpoint and a silent initial import", func(ctx SpecContext) {
@@ -85,18 +91,18 @@ var _ = It("delivers signed external calendar changes with a durable checkpoint 
 		Expect(state.Token).To(Equal(before))
 		return base, nil
 	}}
-	Expect(e.pollCalendars(ctx, fixture)).To(Succeed())
+	Expect(e.pollCalendars(ctx, fixture, nil)).To(Succeed())
 	Expect(e.deliver(ctx)).To(BeFalse())
 	peer := e
 	peer.db = openSyntheticDB(dsn, prefix)
 	fixture.discoveryError = errors.New("synthetic unavailable")
-	Expect(peer.pollCalendars(ctx, fixture)).To(MatchError(fixture.discoveryError))
+	Expect(peer.pollCalendars(ctx, fixture, nil)).To(MatchError(fixture.discoveryError))
 	fixture.discoveryError = nil
 	fixture.sync = func(state calendar.SyncState) (calendar.SyncState, error) {
 		Expect(state).To(Equal(base))
 		return calendar.SyncState{}, errors.New("synthetic sync failure")
 	}
-	Expect(peer.pollCalendars(ctx, fixture)).To(MatchError("synthetic sync failure"))
+	Expect(peer.pollCalendars(ctx, fixture, nil)).To(MatchError("synthetic sync failure"))
 	delta := calendar.SyncState{Token: "caught-up", Resources: map[string]calendar.Resource{
 		"to-update": {ETag: `"after"`, Event: true},
 		"created":   {ETag: `"created"`, Event: true},
@@ -107,15 +113,15 @@ var _ = It("delivers signed external calendar changes with a durable checkpoint 
 		Expect(e.pollCalendars(ctx, calendarFixture{sync: func(other calendar.SyncState) (calendar.SyncState, error) {
 			Expect(other).To(Equal(base))
 			return delta, nil
-		}})).To(Succeed())
+		}}, nil)).To(Succeed())
 		return delta, nil
 	}
-	Expect(peer.pollCalendars(ctx, fixture)).To(Succeed())
+	Expect(peer.pollCalendars(ctx, fixture, nil)).To(Succeed())
 	fixture.sync = func(state calendar.SyncState) (calendar.SyncState, error) {
 		Expect(state).To(Equal(delta))
 		return delta, nil
 	}
-	Expect(peer.pollCalendars(ctx, fixture)).To(Succeed())
+	Expect(peer.pollCalendars(ctx, fixture, nil)).To(Succeed())
 	Expect(db.Model(&delivery{}).Count(&count).Error).To(Succeed())
 	Expect(count).To(Equal(int64(3)))
 	status = 503
@@ -239,4 +245,153 @@ var _ = It("defaults to five minutes and uses bounded exponential fallback when 
 	delay, count := calendarPollDelay(interval, 12, now, nil)
 	Expect(delay).To(Equal(interval))
 	Expect(count).To(BeZero())
+})
+
+var _ = It("resumes bounded staging across replicas and commits the rebuilt inventory and callbacks once", func(ctx SpecContext) {
+	db, dsn, prefix := database(ctx)
+	worker := events{db: db, binding: "synthetic-binding"}
+	peer := events{db: openSyntheticDB(dsn, prefix), binding: worker.binding}
+	fixture := calendarFixture{calendars: []calendar.Calendar{{ID: "large"}, {ID: "small"}}}
+	scope := digest([]byte(worker.binding + ":" + fixture.SyncScope()))
+	now := time.Now()
+	Expect(db.Create(&subscription{ID: "synthetic", Binding: worker.binding, Name: calendarChanged,
+		Started: now.Add(-time.Hour), Expires: now.Add(time.Hour)}).Error).To(Succeed())
+
+	oldA := calendar.Resource{ETag: `"old-a"`, Event: true}
+	oldB := calendar.Resource{ETag: `"old-b"`, Event: true}
+	newA := calendar.Resource{ETag: `"new-a"`, Event: true}
+	newC := calendar.Resource{ETag: `"new-c"`, Event: true}
+	var calls []string
+	var stage int
+	fixture.syncPage = func(_ context.Context, cal calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		calls = append(calls, cal.ID)
+		if cal.ID == "small" {
+			return calendar.SyncState{Token: "small-baseline"}, false, nil
+		}
+		if stage != 0 {
+			Expect(state.Token).To(Equal(fmt.Sprint(stage)))
+		} else {
+			Expect(state.Token).To(BeEmpty())
+		}
+		stage++
+		return calendar.SyncState{Token: fmt.Sprint(stage), Resources: map[string]calendar.Resource{"a": oldA}}, true, nil
+	}
+	Expect(worker.pollCalendars(ctx, fixture, nil)).To(Succeed())
+	Expect(calls[:2]).To(Equal([]string{"large", "small"}))
+	Expect(stage).To(Equal(calendarPagesPerRound))
+
+	read := func() calendarCheckpoint {
+		var state calendarCheckpoint
+		Expect(peer.db.Take(&state, "scope = ? AND calendar_id = ?", scope, "large").Error).To(Succeed())
+		return state
+	}
+	count := func() int64 {
+		var n int64
+		Expect(db.Model(&delivery{}).Count(&n).Error).To(Succeed())
+		return n
+	}
+	Expect(read().StagedToken).To(Equal(fmt.Sprint(calendarPagesPerRound)))
+	Expect(read().Token).To(BeEmpty())
+	Expect(count()).To(BeZero())
+	fixture.syncPage = func(_ context.Context, cal calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		if cal.ID == "small" {
+			Expect(state.Token).To(Equal("small-baseline"))
+			return state, false, nil
+		}
+		Expect(state.Token).To(Equal(fmt.Sprint(calendarPagesPerRound)))
+		return calendar.SyncState{}, false, errors.New("synthetic interrupted page")
+	}
+	Expect(peer.pollCalendars(ctx, fixture, nil)).To(MatchError("synthetic interrupted page"))
+	Expect(read().StagedToken).To(Equal(fmt.Sprint(calendarPagesPerRound)))
+
+	fixture.syncPage = func(_ context.Context, _ calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		Expect(state.Token).To(Equal(fmt.Sprint(calendarPagesPerRound)))
+		return calendar.SyncState{Token: "baseline", Resources: map[string]calendar.Resource{"a": oldA, "b": oldB}}, false, nil
+	}
+	cal := calendar.Calendar{ID: "large"}
+	Expect(peer.pollCalendarPage(ctx, fixture, scope, cal)).To(BeFalse())
+	Expect(read().Token).To(Equal("baseline"))
+	Expect(read().StagedToken).To(BeEmpty())
+	Expect(count()).To(BeZero())
+
+	fixture.syncPage = func(_ context.Context, _ calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		Expect(state.Token).To(Equal("baseline"))
+		return calendar.SyncState{Token: "expired-delta", Resources: map[string]calendar.Resource{"phantom": oldA}}, true, nil
+	}
+	Expect(worker.pollCalendarPage(ctx, fixture, scope, cal)).To(BeTrue())
+	Expect(read().Token).To(Equal("baseline"))
+	Expect(count()).To(BeZero())
+
+	// The server rejected the staged token. The winning replica starts a fresh
+	// inventory while the other holds the stale checkpoint version.
+	rebuilt := fixture
+	rebuilt.syncPage = func(_ context.Context, _ calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		Expect(state.Token).To(Equal("expired-delta"))
+		return calendar.SyncState{Token: "fresh-page", Resources: map[string]calendar.Resource{"a": newA}}, true, nil
+	}
+	fixture.syncPage = func(_ context.Context, _ calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		Expect(state.Token).To(Equal("expired-delta"))
+		Expect(peer.pollCalendarPage(ctx, rebuilt, scope, cal)).To(BeTrue())
+		return calendar.SyncState{Token: "stale-final"}, false, nil
+	}
+	Expect(worker.pollCalendarPage(ctx, fixture, scope, cal)).To(BeFalse())
+	Expect(read().Resources).To(HaveKey("b"))
+	Expect(read().StagedResources).NotTo(HaveKey("phantom"))
+	Expect(count()).To(BeZero())
+
+	fixture.syncPage = func(_ context.Context, _ calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		Expect(state.Token).To(Equal("fresh-page"))
+		return calendar.SyncState{Token: "fresh-final", Resources: map[string]calendar.Resource{"a": newA, "c": newC}}, false, nil
+	}
+	Expect(worker.pollCalendarPage(ctx, fixture, scope, cal)).To(BeFalse())
+	Expect(read().StagedToken).To(BeEmpty())
+	Expect(read().StagedResources).To(BeNil())
+	var jobs []delivery
+	Expect(db.Find(&jobs).Error).To(Succeed())
+	got := map[string]string{}
+	for _, job := range jobs {
+		got[job.CalendarEventID] = job.Operation
+	}
+	Expect(got).To(Equal(map[string]string{"a": "updated", "b": "deleted", "c": "created"}))
+	Expect(jobs).To(HaveLen(3))
+	fixture.syncPage = func(_ context.Context, _ calendar.Calendar, state calendar.SyncState) (calendar.SyncState, bool, error) {
+		Expect(state.Token).To(Equal("fresh-final"))
+		return state, false, nil
+	}
+	Expect(peer.pollCalendarPage(ctx, fixture, scope, cal)).To(BeFalse())
+	Expect(count()).To(Equal(int64(3)))
+})
+
+var _ = It("starts the next round with the calendar interrupted by the previous round deadline", func(ctx SpecContext) {
+	db, _, _ := database(ctx)
+	worker := events{db: db}
+	fixture := calendarFixture{calendars: []calendar.Calendar{{ID: "b"}, {ID: "c"}, {ID: "a"}}}
+	lease, acquired, err := worker.claimCalendarPoll(ctx, fixture.SyncScope(), time.Now())
+	Expect(err).NotTo(HaveOccurred())
+	Expect(acquired).To(BeTrue())
+	short, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var visits []string
+	fixture.syncPage = func(_ context.Context, cal calendar.Calendar, _ calendar.SyncState) (calendar.SyncState, bool, error) {
+		visits = append(visits, cal.ID)
+		if cal.ID == "b" {
+			cancel()
+			return calendar.SyncState{}, false, short.Err()
+		}
+		return calendar.SyncState{Token: "done"}, false, nil
+	}
+	Expect(worker.pollCalendars(short, fixture, &lease)).To(MatchError(context.Canceled))
+	Expect(visits).To(Equal([]string{"a", "b"}))
+
+	next, acquired, err := worker.claimCalendarPoll(ctx, fixture.SyncScope(), lease.NextAttempt.Add(time.Second))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(acquired).To(BeTrue())
+	Expect(next.Cursor).To(Equal("a"))
+	visits = nil
+	fixture.syncPage = func(_ context.Context, cal calendar.Calendar, _ calendar.SyncState) (calendar.SyncState, bool, error) {
+		visits = append(visits, cal.ID)
+		return calendar.SyncState{Token: "done"}, false, nil
+	}
+	Expect(worker.pollCalendars(ctx, fixture, &next)).To(Succeed())
+	Expect(visits).To(Equal([]string{"b", "c", "a"}))
 })

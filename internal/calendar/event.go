@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -35,6 +34,9 @@ type Range struct {
 	Start      time.Time `json:"start" jsonschema:"Inclusive RFC3339 start"`
 	End        time.Time `json:"end" jsonschema:"Exclusive RFC3339 end within 93 days of start"`
 	Query      string    `json:"query,omitempty"`
+	Timezone   string    `json:"timezone,omitempty" jsonschema:"IANA timezone for all-day and floating times. Defaults to the start offset"`
+	Limit      int       `json:"limit,omitempty" jsonschema:"Page size, up to 100. Defaults to 100"`
+	Offset     int       `json:"offset,omitempty" jsonschema:"Next offset returned by the previous page"`
 }
 
 type Dates struct {
@@ -93,6 +95,14 @@ var etagPattern = regexp.MustCompile(`^"[!#-~]{1,512}"$`)
 var requestIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{16,128}$`)
 
 func parseEvent(ref Revision, raw string) (Event, *ical.Calendar, error) {
+	event, cal, err := decodeCalendarEvent(ref, raw)
+	if err == nil && len(event.Instances) == 0 {
+		return Event{}, nil, errors.New("iCloud calendar resource contains no event")
+	}
+	return event, cal, err
+}
+
+func decodeCalendarEvent(ref Revision, raw string) (Event, *ical.Calendar, error) {
 	decoder := ical.NewDecoder(strings.NewReader(raw))
 	cal, err := decoder.Decode()
 	if err != nil {
@@ -119,7 +129,7 @@ func parseEvent(ref Revision, raw string) (Event, *ical.Calendar, error) {
 		instance := Instance{UID: value("UID"), Title: title, Description: desc, Location: location, Start: value("DTSTART"), End: value("DTEND"),
 			Duration: value("DURATION"), Rule: value("RRULE"), RecurrenceID: value("RECURRENCE-ID"), Status: value("STATUS")}
 		if start := p.Get("DTSTART"); start != nil {
-			instance.AllDay = start.ValueType() == ical.ValueDate
+			instance.AllDay = start.ValueType() == ical.ValueDate || len(start.Value) == len("20060102")
 			instance.Timezone = start.Params.Get("TZID")
 		}
 		if end := p.Get("DTEND"); end != nil {
@@ -142,67 +152,8 @@ func parseEvent(ref Revision, raw string) (Event, *ical.Calendar, error) {
 		event.ManagedScheduling = event.ManagedScheduling || p.Get("ATTENDEE") != nil || p.Get("ORGANIZER") != nil
 		event.Instances = append(event.Instances, instance)
 	}
-	if len(event.Instances) == 0 {
-		return Event{}, nil, errors.New("iCloud calendar resource contains no event")
-	}
 	event.Recurring = event.Recurring || len(event.Instances) > 1
 	return event, cal, nil
-}
-
-func (c *Client) list(ctx context.Context, in Range) ([]Event, error) {
-	if in.Start.IsZero() || !in.Start.Before(in.End) || in.End.Sub(in.Start) > 93*24*time.Hour || len(in.Query) > 512 {
-		return nil, errors.New("provide an ordered RFC3339 date range of at most 93 days and a query of at most 512 bytes")
-	}
-	cal, err := c.collection(ctx, in.CalendarID)
-	if err != nil {
-		return nil, err
-	}
-	const layout = "20060102T150405Z"
-	query := fmt.Sprintf(`<C:calendar-query%s><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="%s" end="%s"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`,
-		properties, in.Start.UTC().Format(layout), in.End.UTC().Format(layout))
-	rows, base, err := c.multi(ctx, "REPORT", cal.target, "1", query)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) > 100 {
-		return nil, errors.New("over 100 iCloud events matched the date range; narrow the range")
-	}
-	result := make([]Event, 0, len(rows))
-	for _, row := range rows {
-		target, err := c.href(base, row.Href)
-		if err != nil {
-			return nil, err
-		}
-		name := strings.TrimPrefix(target.Path, cal.target.Path)
-		expected, err := eventTarget(cal, name)
-		if err != nil || *expected != *target {
-			return nil, errors.New("iCloud returned an event outside its calendar")
-		}
-		var props davProps
-		for _, p := range row.Properties {
-			if !successful(p.Status) {
-				continue
-			}
-			if p.Prop.Data != "" {
-				props.Data = p.Prop.Data
-			}
-			if p.Prop.ETag != "" {
-				props.ETag = p.Prop.ETag
-			}
-		}
-		event, _, err := parseEvent(Revision{Lookup{cal.ID, id(name)}, props.ETag}, props.Data)
-		if err != nil {
-			return nil, err
-		}
-		for _, instance := range event.Instances {
-			if strings.Contains(strings.ToLower(instance.Title+"\n"+instance.Description+"\n"+instance.Location), strings.ToLower(in.Query)) {
-				result = append(result, event)
-				break
-			}
-		}
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].EventID < result[j].EventID })
-	return result, nil
 }
 
 func targetForLookup(cal Calendar, lookup Lookup) (*url.URL, error) {

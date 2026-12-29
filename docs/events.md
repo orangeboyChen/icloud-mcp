@@ -87,12 +87,17 @@ increase the retry interval exponentially with jitter. Cooldowns survive worker
 restarts.
 
 The first successful sync of each calendar establishes
-a silent baseline. After that, it persists the WebDAV sync token, resource
-revisions and queued callbacks in PostgreSQL transactionally. Replicas share the
-checkpoint and only one commits each revision. An expired token triggers a
-fresh inventory and comparison with the last committed state. A failed or
-incomplete sync retains the previous checkpoint. Removing access to a whole
-calendar does not publish deletions for its contents.
+a silent baseline. During sync, each completed page saves a staging token
+and inventory in PostgreSQL. A later poll can resume from that page after a
+failure, deadline or worker restart. The worker gives other calendars a turn
+before returning to a paginated calendar and resumes with the interrupted
+calendar after a round deadline.
+
+Only a completed inventory replaces the committed checkpoint and queues
+callbacks, in the same transaction. Replicas share the checkpoint and only
+one commits each revision. An expired token starts a fresh staged inventory
+while retaining the last committed state for comparison. Removing access to
+a whole calendar does not publish deletions for its contents.
 
 Timestamps reflect when the service observed the change. Several edits between
 checks can collapse into one update, and an event created and removed between

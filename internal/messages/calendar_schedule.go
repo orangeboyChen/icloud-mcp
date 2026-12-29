@@ -24,6 +24,7 @@ const (
 type calendarPollSchedule struct {
 	Scope       string `gorm:"primaryKey"`
 	Owner       string
+	Cursor      string
 	NextAttempt time.Time
 	Failures    int
 }
@@ -66,7 +67,7 @@ func (e events) pollCalendarOnSchedule(ctx context.Context, source calendarSourc
 		return calendarLeaseCheck, err
 	}
 	round, cancel := context.WithTimeout(ctx, calendarRoundTimeout)
-	pollErr := e.pollCalendars(round, source)
+	pollErr := e.pollCalendars(round, source, &state)
 	cancel()
 	now := time.Now()
 	delay, failures := calendarPollDelay(interval, state.Failures, now, pollErr)

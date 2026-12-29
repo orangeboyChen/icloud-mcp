@@ -68,7 +68,7 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	case "REPORT":
 		raw, _ := io.ReadAll(r.Body)
-		if r.URL.Path != "/users/cal/" || r.Header.Get("Depth") != "1" || !strings.Contains(string(raw), "20260401T000000Z") {
+		if r.URL.Path != "/users/cal/" || r.Header.Get("Depth") != "1" || !strings.Contains(string(raw), `<C:expand start="20260401T000000Z" end="20260420T000000Z"/>`) {
 			w.WriteHeader(400)
 			return
 		}
@@ -195,11 +195,10 @@ var _ = Describe("iCloud CalDAV", func() {
 		f.mu.Lock()
 		f.data = strings.Replace(original, "X-EXAMPLE:retain", "RRULE:FREQ=DAILY\r\nEXDATE;VALUE=DATE:20260402\r\nRDATE;VALUE=DATE:20260403", 1)
 		f.mu.Unlock()
-		items, err := c.list(ctx, dates)
+		event, err := c.get(ctx, lookup)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(items).To(HaveLen(1))
-		Expect(items[0].Recurring).To(BeTrue())
-		Expect(items[0].Instances[0].AllDay).To(BeTrue())
+		Expect(event.Recurring).To(BeTrue())
+		Expect(event.Instances[0].AllDay).To(BeTrue())
 		_, err = c.mutate(ctx, rev, nil)
 		Expect(err).To(MatchError(ContainSubstring("recurring")))
 		f.mu.Lock()

@@ -139,11 +139,21 @@ to use their existing Shortcuts and ingest configuration.
 2. Call `list_events` with that ID, `start: "2026-04-01T00:00:00Z"` and
    `end: "2026-04-08T00:00:00Z"`. Use `search_events` with the same arguments
    plus `query: "planning"` for a literal title, description or location match.
-   The query can span at most 93 days and return at most 100 resources.
-   Narrow the range on a limit error.
-3. Call `get_event` with the calendar and event IDs. Read results use the
-   original iCalendar date values and TZIDs. A recurring result contains the
-   series and its stored exceptions as components, without expanding occurrences.
+   Both tools return individual occurrences in actual start order, up to 100
+   per page. Keep the same query and pass the returned `next_offset` as
+   `offset` to read the next page. Each page re-queries iCloud, so intervening
+   edits can shift page boundaries. The query can span at most 93 days and
+   match up to 100 resources or 1,000 occurrences. Narrow the range on a
+   limit error. Pass an IANA `timezone` to interpret
+   all-day and floating times across DST. The default is the fixed UTC offset
+   of `start`. Results include UTC `start` and `end` and the expanded
+   iCalendar values. The `event_id` and `etag` identify the stored resource
+   and can repeat across occurrences. Each result has its own
+   `occurrence_id`, with the original `recurrence_id` from the server when
+   present.
+3. Call `get_event` with the calendar and event IDs for the original resource.
+   A recurring result contains its stored series and exceptions, with the
+   original iCalendar dates and TZIDs. Recurring instances are read-only.
 4. Call `create_event` with the calendar ID, a unique `request_id`, `title` and
    `dates`. For an all-day event, use
    `{"start":"2026-04-01","end":"2026-04-02","all_day":true}`, with an exclusive
