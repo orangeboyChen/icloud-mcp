@@ -53,7 +53,7 @@ The shared Shortcut filters on the phone before counting and paging. It sends di
 
 ## Shortcut setup
 
-The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the read client. The server does not log in to Apple or require a Mac after the Shortcut is signed.
+The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the MCP client. Messages import works independently of any CalDAV login and runs without a Mac after the Shortcut is signed.
 
 Download the signed, credential-free [Messages Shortcut](shortcuts/Messages.shortcut) and open it on the iPhone. During import, replace the placeholder HTTPS origin and ingest key and set the optional number allowlist in the third question (default `OFF`). The fourth question enables local counters and last-page status for manual checks. Leave it at `OFF` for automation. The template searches the last seven days on an empty timeline, then resumes from the latest stored message even after longer gaps. If the direct download is blocked by the current iOS policy, build and sign the same template on macOS:
 
