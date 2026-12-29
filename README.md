@@ -53,7 +53,7 @@ The shared Shortcut filters on the phone before counting and paging. It sends di
 
 ## Shortcut setup
 
-The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the read client. The server does not log in to Apple or require a Mac after the Shortcut is signed.
+The iPhone Shortcut is the message exporter. It uses `INGEST_API_KEY` only and sends the selected Messages records to `/v1/messages/ingest`; `MCP_API_KEY` stays on the MCP client. Messages import works independently of any CalDAV login and runs without a Mac after the Shortcut is signed.
 
 Download the signed, credential-free [Messages Shortcut](shortcuts/Messages.shortcut) and open it on the iPhone. During import, replace the placeholder HTTPS origin and ingest key and set the optional number allowlist in the third question (default `OFF`). The fourth question enables local counters and last-page status for manual checks. Leave it at `OFF` for automation. The template searches the last seven days on an empty timeline, then resumes from the latest stored message even after longer gaps. If the direct download is blocked by the current iOS policy, build and sign the same template on macOS:
 
@@ -118,3 +118,72 @@ docker build -t icloud-mcp:smoke .
 Set `TEST_DATABASE_URL` to a **disposable** PostgreSQL URL before running Go tests. The integration suite uses isolated table prefixes and the main entry-point test migrates the test database. Without it the database tests skip. Tests use Ginkgo, Gomega, gomock, synthetic JSON and a local TLS receiver. Run `go generate ./internal/messages` to regenerate the mock.
 
 CI enforces more than 90% overall statement coverage and runs the container on native Linux AMD64 and ARM64 runners. The manual Release workflow accepts a semantic version or an automatic patch, minor or major bump. It validates the tag, runs checks, builds both images by digest, smoke-tests them, verifies the multi-platform manifest in GHCR and creates a GitHub release. The image uses a non-root user and a read-only filesystem. Replicas of the same deployment must share PostgreSQL, keys, event settings and clock synchronization.
+
+## iCloud Calendar
+
+Calendar tools use Apple iCloud CalDAV over HTTPS from the service. They work on
+Linux without a running Apple device. Enable two-factor authentication on the
+Apple Account and generate an [app-specific password](https://support.apple.com/en-us/102654).
+In K3s, inject `ICLOUD_CALDAV_ACCOUNT` and `ICLOUD_CALDAV_APP_PASSWORD` from a
+Kubernetes Secret using `secretKeyRef`. Keep the Secret outside source control.
+Allow HTTPS egress to `caldav.icloud.com` and the iCloud CalDAV shard discovered
+for the account (`p<number>-caldav.icloud.com`). This integration uses private
+CalDAV collections. Published webcal/ICS links only provide a read-only feed.
+
+Use the existing `MCP_API_KEY` at `/mcp`. A holder of that key can read calendars
+and make changes within the account's privileges. Missing Calendar credentials
+produce a configuration error when a Calendar tool is used. Messages continue
+to use their existing Shortcuts and ingest configuration.
+
+1. Call `list_calendars` to get a `calendar_id` and the available write privileges.
+2. Call `list_events` with that ID, `start: "2026-04-01T00:00:00Z"` and
+   `end: "2026-04-08T00:00:00Z"`. Use `search_events` with the same arguments
+   plus `query: "planning"` for a literal title, description or location match.
+   Both tools return individual occurrences in actual start order, up to 100
+   per page. Keep the same query and pass the returned `next_offset` as
+   `offset` to read the next page. Each page re-queries iCloud, so intervening
+   edits can shift page boundaries. The query can span at most 93 days and
+   match up to 100 resources or 1,000 occurrences. Narrow the range on a
+   limit error. Pass an IANA `timezone` to interpret
+   all-day and floating times across DST. The default is the fixed UTC offset
+   of `start`. Results include UTC `start` and `end` and the expanded
+   iCalendar values. The `event_id` and `etag` identify the stored resource
+   and can repeat across occurrences. Each result has its own
+   `occurrence_id`, with the original `recurrence_id` from the server when
+   present.
+3. Call `get_event` with the calendar and event IDs for the original resource.
+   A recurring result contains its stored series and exceptions, with the
+   original iCalendar dates and TZIDs. Recurring instances are read-only.
+4. Call `create_event` with the calendar ID, a unique `request_id`, `title` and
+   `dates`. For an all-day event, use
+   `{"start":"2026-04-01","end":"2026-04-02","all_day":true}`, with an exclusive
+   end date. For timed events, pass RFC3339 instants with explicit offsets.
+   An optional IANA `timezone` validates both offsets against DST. The service
+   stores newly specified timed dates in UTC. Optional fields include
+   `location`, `description` and `reminder_minutes`.
+5. Call `update_event` with both IDs, the current `etag` and only the fields
+   to change. Omit `dates` to preserve the existing date properties. Set
+   `reminder_minutes` to `-1` to clear display alarms. Call `delete_event` with
+   both IDs and the current `etag` when the user authorizes deletion. Refresh
+   the event after a version conflict or a successful write without a new ETag.
+
+Reusing a creation request ID prevents duplicate writes to an existing resource.
+A repeated successful creation may return a conflict. List events to recover it.
+Writes are limited to standalone events without organizers or attendees. Moving
+events between calendars, editing series or exceptions, and invitations are
+outside the current tool set.
+
+Set `MCP_EVENTS_ENABLED=true` with the Calendar credentials to enable
+[`calendar.changed` subscriptions](docs/events.md#calendar-changes). On Linux,
+the service syncs each visible calendar with iCloud every five minutes by default
+and queues
+signed webhooks for observed event creations, updates and deletions, including
+changes from iPhone, Mac, iCloud.com or the MCP write tools. It uses the same
+PostgreSQL database and callback policy as Messages. Set
+`ICLOUD_CALDAV_SYNC_INTERVAL` to override the polling interval.
+
+The implementation uses WebDAV discovery, CalDAV date queries and conditional
+writes from [RFC 4791](https://datatracker.ietf.org/doc/html/rfc4791). The
+`go-ical` parser/encoder keeps properties and components during edits. Tests
+exercise the MCP HTTP transport against a synthetic TLS CalDAV server, without
+using a live Apple account.
