@@ -23,7 +23,7 @@ const properties = ` xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"`
 
 var errResourceNotFound = errors.New("iCloud calendar resource not found")
 
-var appleHost = regexp.MustCompile(`^(caldav|p[0-9]+-caldav)\.icloud\.com$`)
+var appleHost = regexp.MustCompile(`^(caldav|p[0-9]+-caldav)\.icloud\.com(\.cn)?$`)
 
 type Client struct {
 	account, password string
