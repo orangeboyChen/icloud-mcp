@@ -101,6 +101,16 @@ func (c *Client) request(ctx context.Context, method string, target *url.URL, bo
 		case 401:
 			return response{}, errors.New("iCloud authentication failed; check the app-specific password")
 		case 403:
+			if method == "REPORT" {
+				var problem struct {
+					XMLName xml.Name  `xml:"DAV: error"`
+					Invalid *struct{} `xml:"DAV: valid-sync-token"`
+				}
+				raw, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+				if xml.Unmarshal(raw, &problem) == nil && problem.Invalid != nil {
+					return response{}, errInvalidSyncToken
+				}
+			}
 			return response{}, errors.New("iCloud denied access to this calendar operation")
 		case 404, 410:
 			return response{}, errors.New("iCloud calendar resource not found")

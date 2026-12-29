@@ -29,9 +29,11 @@ import (
 )
 
 const messageReceived = "message.received"
+const calendarChanged = "calendar.changed"
 
 type subscription struct {
 	ID      string `gorm:"primaryKey"`
+	Name    string `gorm:"not null;default:message.received"`
 	Binding string
 	URL     string
 	Secret  []byte
@@ -40,20 +42,24 @@ type subscription struct {
 }
 
 type delivery struct {
-	SubscriptionID string `gorm:"primaryKey"`
-	MessageID      string `gorm:"primaryKey"`
-	EventID        string
-	MessageTime    time.Time
-	Occurred       time.Time
-	NextAttempt    time.Time `gorm:"index"`
-	Attempts       int
+	SubscriptionID  string `gorm:"primaryKey"`
+	MessageID       string `gorm:"primaryKey"`
+	EventID         string
+	MessageTime     time.Time
+	CalendarID      string
+	CalendarEventID string
+	Operation       string
+	Occurred        time.Time
+	NextAttempt     time.Time `gorm:"index"`
+	Attempts        int
 }
 
 // events stores verified subscriptions and outbox jobs in the shared database.
 type events struct {
-	db      *gorm.DB
-	binding string
-	client  *http.Client
+	db              *gorm.DB
+	binding         string
+	client          *http.Client
+	calendarEnabled bool
 }
 
 var publicIPv6 = netip.MustParsePrefix("2000::/3")
@@ -183,15 +189,16 @@ type eventParams struct {
 	Arguments struct{}
 	Delivery  struct{ Mode, URL, Secret string }
 	TTL       *int64 `json:"ttlMs"`
-	MaxAge    *int64 `json:"maxAgeMs"` // Accepted but unused: message.received does not support replay.
+	MaxAge    *int64 `json:"maxAgeMs"` // Accepted but unused: events do not support replay.
 	Cursor    *string
 }
 
 func (p eventParams) valid(unsubscribe bool) bool {
-	return p.Name == messageReceived && p.Cursor == nil && (p.Delivery.Mode == "webhook" || unsubscribe && p.Delivery.Mode == "")
+	return (p.Name == messageReceived || p.Name == calendarChanged) && p.Cursor == nil && (p.Delivery.Mode == "webhook" || unsubscribe && p.Delivery.Mode == "")
 }
 
-var eventDefinition = json.RawMessage(`{"events":[{"name":"message.received","description":"Newly imported message. Fetch its content with get_message.","delivery":["webhook"],"inputSchema":{"type":"object","properties":{},"additionalProperties":false},"payloadSchema":{"type":"object","properties":{"message_id":{"type":"string"},"message_time":{"type":"string","format":"date-time"}},"required":["message_id","message_time"],"additionalProperties":false}}]}`)
+var messageEventDefinition = json.RawMessage(`{"name":"message.received","description":"Newly imported message. Fetch its content with get_message.","delivery":["webhook"],"inputSchema":{"type":"object","properties":{},"additionalProperties":false},"payloadSchema":{"type":"object","properties":{"message_id":{"type":"string"},"message_time":{"type":"string","format":"date-time"}},"required":["message_id","message_time"],"additionalProperties":false}}`)
+var calendarEventDefinition = json.RawMessage(`{"name":"calendar.changed","description":"Observed iCloud calendar event creation, update or deletion. Fetch existing events with get_event.","delivery":["webhook"],"inputSchema":{"type":"object","properties":{},"additionalProperties":false},"payloadSchema":{"type":"object","properties":{"calendar_id":{"type":"string"},"event_id":{"type":"string"},"operation":{"type":"string","enum":["created","updated","deleted"]}},"required":["calendar_id","event_id","operation"],"additionalProperties":false}}`)
 
 type eventResponse struct {
 	header http.Header
@@ -279,17 +286,21 @@ func (e events) wrap(next http.Handler) http.Handler {
 // request verifies a receiver before persisting it. A new or changed subscription starts at this baseline.
 func (e events) request(ctx context.Context, method string, raw json.RawMessage) (any, int, string) {
 	if method == "events/list" {
-		return eventDefinition, 0, ""
+		definitions := []json.RawMessage{messageEventDefinition}
+		if e.calendarEnabled {
+			definitions = append(definitions, calendarEventDefinition)
+		}
+		return map[string]any{"events": definitions}, 0, ""
 	}
 
 	var p eventParams
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	unsubscribe := method == "events/unsubscribe"
-	if decoder.Decode(&p) != nil || !p.valid(unsubscribe) || !e.allowedCallback(p.Delivery.URL) {
-		return nil, -32602, "Invalid message event parameters or callback"
+	if decoder.Decode(&p) != nil || !p.valid(unsubscribe) || (p.Name == calendarChanged && !e.calendarEnabled && !unsubscribe) || !e.allowedCallback(p.Delivery.URL) {
+		return nil, -32602, "Invalid event parameters or callback"
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{e.binding, messageReceived, p.Delivery.URL}, "\x00")))
+	sum := sha256.Sum256([]byte(strings.Join([]string{e.binding, p.Name, p.Delivery.URL}, "\x00")))
 	id := "sub_" + hex.EncodeToString(sum[:])
 	if unsubscribe {
 		if e.db.WithContext(ctx).Where("binding = ?", e.binding).Delete(&subscription{ID: id}).Error != nil {
@@ -305,7 +316,7 @@ func (e events) request(ctx context.Context, method string, raw json.RawMessage)
 	if p.TTL != nil && *p.TTL < ttl.Milliseconds() {
 		ttl = time.Duration(*p.TTL) * time.Millisecond
 	}
-	sub := subscription{ID: id, Binding: e.binding, URL: p.Delivery.URL, Secret: secret}
+	sub := subscription{ID: id, Name: p.Name, Binding: e.binding, URL: p.Delivery.URL, Secret: secret}
 	var existing subscription
 	found := e.db.WithContext(ctx).Take(&existing, "id = ?", id).Error
 	if found != nil && !errors.Is(found, gorm.ErrRecordNotFound) {
@@ -374,7 +385,7 @@ func (e events) active(db *gorm.DB, now time.Time) *gorm.DB {
 // enqueue runs in the import transaction and receives only rows inserted by that transaction.
 func (e events) enqueue(tx *gorm.DB, rows []Message, now time.Time) error {
 	var subs []subscription
-	if err := e.active(tx, now).Find(&subs).Error; err != nil {
+	if err := e.active(tx, now).Where("name = ?", messageReceived).Find(&subs).Error; err != nil {
 		return err
 	}
 	var jobs []delivery
@@ -395,7 +406,12 @@ func (e events) enqueue(tx *gorm.DB, rows []Message, now time.Time) error {
 }
 
 func (e events) pruneSubscriptions(ctx context.Context, now time.Time) error {
-	return e.db.WithContext(ctx).Where("expires <= ?", now).Delete(&subscription{}).Error
+	return e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("expires <= ?", now).Delete(&subscription{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("occurred < ?", now.Add(-24*time.Hour)).Delete(&delivery{}).Error
+	})
 }
 
 // run polls durable jobs. PostgreSQL SKIP LOCKED distributes attempts among replicas.
@@ -432,7 +448,7 @@ func (e events) deliver(ctx context.Context) (bool, error) {
 	err := e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var row delivery
 		now := time.Now().UTC()
-		err := tx.Where("next_attempt <= ?", now).
+		err := tx.Where("next_attempt <= ? AND subscription_id IN (?)", now, e.active(tx, now).Select("id")).
 			Clauses(clause.OrderBy{Columns: []clause.OrderByColumn{{Column: clause.Column{Name: "next_attempt"}}}}).
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -456,7 +472,11 @@ func (e events) deliver(ctx context.Context) (bool, error) {
 		if row.Occurred.Before(sub.Started) {
 			return tx.Delete(&row).Error
 		}
-		body, _ := json.Marshal(map[string]any{"eventId": row.EventID, "name": messageReceived, "timestamp": row.Occurred, "data": map[string]any{"message_id": row.MessageID, "message_time": row.MessageTime}, "cursor": nil})
+		data := map[string]any{"message_id": row.MessageID, "message_time": row.MessageTime}
+		if sub.Name == calendarChanged {
+			data = map[string]any{"calendar_id": row.CalendarID, "event_id": row.CalendarEventID, "operation": row.Operation}
+		}
+		body, _ := json.Marshal(map[string]any{"eventId": row.EventID, "name": sub.Name, "timestamp": row.Occurred, "data": data, "cursor": nil})
 		code, _ := e.post(ctx, sub, row.EventID, body, false)
 		if ctx.Err() != nil {
 			return ctx.Err()

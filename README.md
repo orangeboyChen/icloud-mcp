@@ -160,8 +160,15 @@ to use their existing Shortcuts and ingest configuration.
 Reusing a creation request ID prevents duplicate writes to an existing resource.
 A repeated successful creation may return a conflict. List events to recover it.
 Writes are limited to standalone events without organizers or attendees. Moving
-events between calendars, editing series or exceptions, invitations, and Calendar
-change subscriptions are outside the current tool set.
+events between calendars, editing series or exceptions, and invitations are
+outside the current tool set.
+
+Set `MCP_EVENTS_ENABLED=true` with the Calendar credentials to enable
+[`calendar.changed` subscriptions](docs/events.md#calendar-changes). On Linux,
+the service syncs each visible calendar periodically with iCloud and queues
+signed webhooks for observed event creations, updates and deletions, including
+changes from iPhone, Mac, iCloud.com or the MCP write tools. It uses the same
+PostgreSQL database and callback policy as Messages.
 
 The implementation uses WebDAV discovery, CalDAV date queries and conditional
 writes from [RFC 4791](https://datatracker.ietf.org/doc/html/rfc4791). The

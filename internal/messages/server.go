@@ -58,8 +58,11 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &store{db: db, key: c.IngestKey}
 	if c.Events {
-		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey))}
+		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey)), calendarEnabled: c.Calendar.Configured()}
 		go s.events.run(ctx)
+		if s.events.calendarEnabled {
+			go s.events.runCalendarSync(ctx, c.Calendar)
+		}
 	}
 	slog.Info("messages ready", "events", c.Events)
 	return s.handler(c.ReadKey, c.Calendar), func() { pool.Close() }, nil
@@ -68,7 +71,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 // migrate creates the shared schema inside one transaction.
 func migrate(ctx context.Context, db *gorm.DB) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.AutoMigrate(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}); err != nil {
+		if err := tx.AutoMigrate(&Message{}, &page{}, &checkpoint{}, &receipt{}, &subscription{}, &delivery{}, &calendarCheckpoint{}); err != nil {
 			return err
 		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&checkpoint{ID: 1}).Error; err != nil {

@@ -1,4 +1,4 @@
-# Message callbacks
+# MCP event callbacks
 
 This implements the MCP Events extension used by Relay. Enable it with `MCP_EVENTS_ENABLED=true`. The service advertises `capabilities.events` during `initialize` and `server/discover` and serves `events/list`, `events/subscribe` and `events/unsubscribe` on authenticated `POST /mcp`. Each call needs a JSON-RPC ID, the read API key and JSON content type. Make only trusted clients subscribers.
 
@@ -50,3 +50,45 @@ Every replica consumes committed jobs with PostgreSQL `FOR UPDATE SKIP LOCKED`. 
 ## Network boundary
 
 Use an HTTPS hostname, default port, and a path. No IP literals, user information, fragments or redirects. By default every resolved address must be public. `MCP_EVENTS_ALLOWED_CIDRS` adds comma-separated trusted CIDRs for internal networks. The dialer checks all returned addresses, pins a validated IP and retains hostname verification. CIDRs expand the trust boundary. Limit egress to the intended receiver and restrict database access because the service must recover signing secrets to retry deliveries.
+
+## Calendar changes
+
+With both Calendar credentials and `MCP_EVENTS_ENABLED=true`, subscribe to
+`calendar.changed` with the same signed webhook procedure and empty arguments.
+The calendar subscription is independent of `message.received`, even when both
+use the same URL. Its payload contains only identifiers and the operation:
+
+```json
+{
+  "eventId": "evt_synthetic",
+  "name": "calendar.changed",
+  "timestamp": "2026-04-01T12:00:00Z",
+  "data": {
+    "calendar_id": "synthetic-calendar",
+    "event_id": "synthetic-event",
+    "operation": "updated"
+  },
+  "cursor": null
+}
+```
+
+The operations are `created`, `updated`, and `deleted`. Look up created or
+updated events with `get_event`. A change to a recurring series or one of its
+exceptions identifies the stored series resource. A resource moved between
+calendars can appear as a deletion and a creation.
+
+The service checks iCloud about once a minute under normal conditions, including
+changes made outside MCP. The first successful sync of each calendar establishes
+a silent baseline. After that, it persists the WebDAV sync token, resource
+revisions and queued callbacks in PostgreSQL transactionally. Replicas share the
+checkpoint and only one commits each revision. An expired token triggers a
+fresh inventory and comparison with the last committed state. A failed or
+incomplete sync retains the previous checkpoint. Removing access to a whole
+calendar does not publish deletions for its contents.
+
+Timestamps reflect when the service observed the change. Several edits between
+checks can collapse into one update, and an event created and removed between
+checks may never become visible. There is no subscription replay. Keep the
+subscription renewed and use `list_events` or `get_event` to reconcile after a
+receiver outage. Synthetic fixtures verify the protocol and delivery behavior.
+A live Apple account is required to verify behavior against Apple's servers.
