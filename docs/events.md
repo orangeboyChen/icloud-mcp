@@ -49,7 +49,7 @@ Every replica consumes committed jobs with PostgreSQL `FOR UPDATE SKIP LOCKED`. 
 
 ## Network boundary
 
-Use an HTTPS hostname, default port, and a path. No IP literals, user information, fragments or redirects. By default every resolved address must be public. `MCP_EVENTS_ALLOWED_CIDRS` adds comma-separated trusted CIDRs for internal networks. The dialer checks all returned addresses, pins a validated IP and retains hostname verification. CIDRs expand the trust boundary. Limit egress to the intended receiver and restrict database access because the service must recover signing secrets to retry deliveries.
+Use an HTTPS hostname and a path. By default, only the default HTTPS port is accepted. Set `MCP_EVENTS_CALLBACK_ORIGINS=https://receiver.example,https://agent.example:54443` to restrict delivery to a comma-separated list of exact HTTPS origins and permit explicitly listed nondefault ports. Origin entries do not include paths, credentials, queries, or fragments. No IP literals, user information, fragments or redirects. By default every resolved address must be public. `MCP_EVENTS_ALLOWED_CIDRS` adds comma-separated trusted CIDRs for internal networks. The dialer checks all returned addresses, pins a validated IP and retains hostname verification. CIDRs expand the trust boundary. Limit egress to the intended receiver and restrict database access because the service must recover signing secrets to retry deliveries.
 
 ## Calendar changes
 

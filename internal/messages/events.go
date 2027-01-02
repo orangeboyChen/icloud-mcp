@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/orangeboyChen/icloud-mcp/internal/callbackorigin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -60,6 +61,7 @@ type events struct {
 	binding         string
 	client          *http.Client
 	calendarEnabled bool
+	origins         callbackorigin.List
 }
 
 var publicIPv6 = netip.MustParsePrefix("2000::/3")
@@ -179,8 +181,14 @@ func validCallbackHost(host string) bool {
 }
 func (e events) allowedCallback(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && validCallbackHost(u.Hostname()) && u.Port() == "" && u.Host == u.Hostname() &&
-		u.User == nil && u.Fragment == "" && u.Path != "" && !strings.Contains(raw, "#")
+	if err != nil || len(raw) > 2048 || u.Scheme != "https" || u.User != nil ||
+		!validCallbackHost(u.Hostname()) || u.Path == "" || strings.ContainsAny(raw, "#\\") {
+		return false
+	}
+	if len(e.origins) != 0 {
+		return e.origins.Matches(u)
+	}
+	return u.Host == u.Hostname()
 }
 
 type eventParams struct {
