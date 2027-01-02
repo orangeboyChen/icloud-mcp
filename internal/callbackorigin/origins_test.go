@@ -3,39 +3,43 @@ package callbackorigin
 import (
 	"net/url"
 	"strings"
-	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
-func TestParseAndMatchExactOrigins(t *testing.T) {
-	unset, err := Parse("")
-	if err != nil || unset != nil || unset.MatchesAddress("agent.example:54443") {
-		t.Fatalf("unset configuration must not grant access: %v", err)
-	}
-	origins, err := Parse("https://Chat.Example, https://agent.example:54443")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for raw, want := range map[string]bool{
-		"https://chat.example/path": true, "https://chat.example:443/path": true,
-		"https://agent.example:54443/path": true,
-		"https://agent.example/path":       false, "https://agent.example:54444/path": false,
-		"https://other.example:54443/path": false,
-	} {
-		u, _ := url.Parse(raw)
-		if origins.Matches(u) != want {
-			t.Errorf("unexpected origin decision for %s", raw)
+var _ = Describe("Exact HTTPS callback origins", func() {
+	It("does not provide an origin grant when unset", func() {
+		unset, err := Parse("")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(unset).To(BeNil())
+		Expect(unset.MatchesAddress("agent.example:54443")).To(BeFalse())
+	})
+	It("recognizes only the configured canonical origin and port", func() {
+		origins, err := Parse("https://Chat.Example, https://agent.example:54443")
+		Expect(err).NotTo(HaveOccurred())
+		for raw, want := range map[string]bool{
+			"https://chat.example/path": true, "https://chat.example:443/path": true,
+			"https://agent.example:54443/path": true,
+			"https://agent.example/path":       false, "https://agent.example:54444/path": false,
+			"https://other.example:54443/path": false,
+		} {
+			u, err := url.Parse(raw)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(origins.Matches(u)).To(Equal(want), raw)
 		}
-	}
-	for _, raw := range []string{
-		" ", "https://*.example", "http://chat.example", "https://chat.example/",
-		"https://chat.example:0", "https://chat.example:65536", "https://chat.example:abc", "https://chat.example:0443",
-		"https://chat.example:", "https://chat.example?value=1", "https://chat.example?",
-		"https://chat.example#", "https://user@chat.example", "https://127.0.0.1",
-		"https://chat.example,https://CHAT.example:443", "https://chat.example,",
-		"https://" + strings.Repeat("a.", 126) + "example",
-	} {
-		if _, err := Parse(raw); err == nil {
-			t.Errorf("accepted invalid configuration %q", raw)
+	})
+	It("rejects malformed and duplicate input", func() {
+		for _, raw := range []string{
+			" ", "https://*.example", "http://chat.example", "https://chat.example/",
+			"https://chat.example:0", "https://chat.example:65536", "https://chat.example:abc", "https://chat.example:0443",
+			"https://chat.example:", "https://chat.example?value=1", "https://chat.example?",
+			"https://chat.example#", "https://user@chat.example", "https://127.0.0.1",
+			"https://chat.example,https://CHAT.example:443", "https://chat.example,",
+			"https://" + strings.Repeat("a.", 126) + "example",
+		} {
+			_, err := Parse(raw)
+			Expect(err).To(HaveOccurred(), raw)
 		}
-	}
-}
+	})
+})
