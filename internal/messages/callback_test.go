@@ -46,7 +46,7 @@ func TestCallbackDialPinsTheValidatedAddress(t *testing.T) {
 			return a, nil
 		}
 		return nil, errors.New("connection failed")
-	}, nil)
+	}, nil, nil)
 	for _, tc := range []struct{ address, outcome string }{
 		{"invalid", "transport_error"}, {"mixed.example:443", "non_public_address"}, {"missing.example:443", "dns_error"}, {"empty.example:443", "dns_no_addresses"},
 	} {
@@ -64,7 +64,7 @@ func TestCallbackDialPinsTheValidatedAddress(t *testing.T) {
 		t.Fatal("unreachable destination returned success")
 	}
 	req := httptest.NewRequest("GET", "https://events.example.com", nil)
-	if err := webhookClient(nil).CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+	if err := webhookClient(nil, nil).CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatal("redirects must not be followed")
 	}
 }
@@ -116,17 +116,17 @@ func TestCallbackAllowedCIDRs(t *testing.T) {
 		dialed = append(dialed, address)
 		return a, nil
 	}
-	if _, err := callbackDial(lookup, connect, nil)(t.Context(), "tcp", "events.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
+	if _, err := callbackDial(lookup, connect, nil, nil)(t.Context(), "tcp", "events.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
 		t.Fatalf("default accepted Fake-IP: %v %v", dialed, err)
 	}
-	dial := callbackDial(lookup, connect, allowed)
+	dial := callbackDial(lookup, connect, allowed, nil)
 	if _, err := dial(t.Context(), "tcp", "mixed.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
 		t.Fatalf("mixed private result accepted: %v %v", dialed, err)
 	}
 	if conn, err := dial(t.Context(), "tcp", "events.example:443"); err != nil || conn != a || len(dialed) != 1 || dialed[0] != "198.18.31.93:443" {
 		t.Fatalf("trusted Fake-IP was not dialed as returned: %v %v", dialed, err)
 	}
-	if err := webhookClient(allowed).CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+	if err := webhookClient(allowed, nil).CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatal("Fake-IP mode must still block redirects")
 	}
 }
