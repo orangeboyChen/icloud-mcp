@@ -75,7 +75,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &store{db: db, key: c.IngestKey}
 	if c.Events {
-		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey)), calendarEnabled: c.Calendar.Configured(), origins: origins}
+		s.events = &events{db: db, client: webhookClient(allowed, origins), binding: digest([]byte(c.ReadKey)), calendarEnabled: c.Calendar.Configured(), origins: origins}
 		go s.events.run(ctx)
 		if s.events.calendarEnabled {
 			go s.events.runCalendarSync(ctx, c.Calendar, interval)

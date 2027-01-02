@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -115,17 +116,18 @@ func parseCallbackCIDRs(raw string) ([]netip.Prefix, error) {
 	return prefixes, nil
 }
 
-func webhookClient(allowed []netip.Prefix) *http.Client {
+func webhookClient(allowed []netip.Prefix, origins callbackorigin.List) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
 		TLSHandshakeTimeout: 5 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
-		DialContext:         callbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowed),
+		DialContext:         callbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowed, origins),
 	}
 	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 var (
+	errCallbackOrigin      = errors.New("callback origin not permitted")
 	errCallbackDNS         = errors.New("callback DNS resolution failed")
 	errCallbackNoAddresses = errors.New("callback hostname has no addresses")
 	errCallbackNonPublic   = errors.New("callback address not public")
@@ -133,11 +135,14 @@ var (
 )
 
 // callbackDial validates resolved addresses and dials only the checked IPs.
-func callbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), allowed []netip.Prefix) func(context.Context, string, string) (net.Conn, error) {
+func callbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), allowed []netip.Prefix, origins callbackorigin.List) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
+		}
+		if len(origins) != 0 && !origins.MatchesAddress(address) {
+			return nil, errCallbackOrigin
 		}
 		ips, err := lookup(ctx, "ip", host)
 		if err != nil {
@@ -147,7 +152,7 @@ func callbackDial(lookup func(context.Context, string, string) ([]netip.Addr, er
 			return nil, errCallbackNoAddresses
 		}
 		for _, ip := range ips {
-			if !callbackIPAllowed(ip, allowed) {
+			if !callbackIPAllowed(ip, allowed) && !origins.AllowsLAN(address, ip) {
 				return nil, fmt.Errorf("%w: resolver returned %s", errCallbackNonPublic, ip)
 			}
 		}
@@ -354,6 +359,9 @@ func (e events) request(ctx context.Context, method string, raw json.RawMessage)
 // post signs the exact body bytes. Retries retain the same webhook ID.
 func (e events) post(ctx context.Context, sub subscription, id string, body []byte, verify bool) (int, string) {
 	if !e.allowedCallback(sub.URL) {
+		if verify {
+			slog.Warn("callback verification failed", "reason", "origin_policy")
+		}
 		return 403, ""
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sub.URL, bytes.NewReader(body))
@@ -371,10 +379,16 @@ func (e events) post(ctx context.Context, sub subscription, id string, body []by
 	req.Header.Set("X-MCP-Subscription-Id", sub.ID)
 	resp, err := e.client.Do(req)
 	if err != nil {
+		if verify {
+			slog.Warn("callback verification failed", "reason", callbackFailureReason(err))
+		}
 		return 0, ""
 	}
 	defer resp.Body.Close()
 	if !verify || resp.StatusCode/100 != 2 {
+		if verify {
+			slog.Warn("callback verification failed", "reason", "http_error", "http_status", resp.StatusCode)
+		}
 		return resp.StatusCode, ""
 	}
 	var ack struct{ Challenge string }
@@ -502,4 +516,22 @@ func (e events) deliver(ctx context.Context) (bool, error) {
 		return tx.Model(&row).Updates(map[string]any{"attempts": row.Attempts + 1, "next_attempt": now.Add(time.Minute << row.Attempts)}).Error
 	})
 	return worked, err
+}
+
+func callbackFailureReason(err error) string {
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, errCallbackOrigin):
+		return "origin_policy"
+	case errors.Is(err, errCallbackNonPublic):
+		return "address_rejected"
+	case errors.Is(err, errCallbackDNS), errors.Is(err, errCallbackNoAddresses):
+		return "dns_error"
+	case errors.As(err, &cert):
+		return "tls_error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "connection_error"
+	}
 }
