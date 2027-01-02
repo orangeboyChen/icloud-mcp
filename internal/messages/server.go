@@ -13,6 +13,7 @@ import (
 
 	"github.com/orangeboyChen/icloud-mcp/internal/calendar"
 
+	"github.com/orangeboyChen/icloud-mcp/internal/callbackorigin"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -27,6 +28,7 @@ type Config struct {
 	CalendarSyncInterval    string
 	Events                  bool
 	CIDRs                   string
+	CallbackOrigins         string
 }
 
 // Environment reads the deployment settings used by Open.
@@ -34,7 +36,8 @@ func Environment() Config {
 	return Config{DSN: os.Getenv("DATABASE_URL"), IngestKey: os.Getenv("INGEST_API_KEY"), ReadKey: os.Getenv("MCP_API_KEY"),
 		Calendar:             calendar.New(os.Getenv("ICLOUD_CALDAV_ACCOUNT"), os.Getenv("ICLOUD_CALDAV_APP_PASSWORD")),
 		CalendarSyncInterval: os.Getenv("ICLOUD_CALDAV_SYNC_INTERVAL"),
-		Events:               os.Getenv("MCP_EVENTS_ENABLED") == "true", CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS")}
+		Events:               os.Getenv("MCP_EVENTS_ENABLED") == "true", CIDRs: os.Getenv("MCP_EVENTS_ALLOWED_CIDRS"),
+		CallbackOrigins: os.Getenv("MCP_EVENTS_CALLBACK_ORIGINS")}
 }
 
 // Open validates configuration, performs transactional schema migration and builds the authenticated HTTP handler.
@@ -55,6 +58,10 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	if err != nil {
 		return nil, nil, errors.New("invalid callback configuration")
 	}
+	origins, err := callbackorigin.Parse(c.CallbackOrigins)
+	if err != nil {
+		return nil, nil, err
+	}
 	db, err := gorm.Open(postgres.Open(c.DSN), &gorm.Config{Logger: logger.Discard, DisableAutomaticPing: true})
 	if err != nil {
 		return nil, nil, errors.New("database configuration failed")
@@ -68,7 +75,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &store{db: db, key: c.IngestKey}
 	if c.Events {
-		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey)), calendarEnabled: c.Calendar.Configured()}
+		s.events = &events{db: db, client: webhookClient(allowed), binding: digest([]byte(c.ReadKey)), calendarEnabled: c.Calendar.Configured(), origins: origins}
 		go s.events.run(ctx)
 		if s.events.calendarEnabled {
 			go s.events.runCalendarSync(ctx, c.Calendar, interval)
